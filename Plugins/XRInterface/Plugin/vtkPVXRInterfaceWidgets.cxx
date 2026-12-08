@@ -5,6 +5,8 @@
 #include "vtk3DWidgetRepresentation.h"
 #include "vtkAbstractMapper3D.h"
 #include "vtkAbstractVolumeMapper.h"
+#include "vtkAbstractWidget.h"
+#include "vtkActor.h"
 #include "vtkAssemblyPath.h"
 #include "vtkBoxRepresentation.h"
 #include "vtkBoxWidget2.h"
@@ -13,15 +15,20 @@
 #include "vtkCellPicker.h"
 #include "vtkCompositeDataSet.h"
 #include "vtkDataObjectTreeIterator.h"
+#include "vtkDisplaySizedImplicitPlaneRepresentation.h"
+#include "vtkDisplaySizedImplicitPlaneWidget.h"
 #include "vtkDistanceRepresentation3D.h"
 #include "vtkDistanceWidget.h"
 #include "vtkGeometryRepresentation.h"
+#include "vtkIdList.h"
 #include "vtkImageData.h"
 #include "vtkImplicitPlaneRepresentation.h"
 #include "vtkImplicitPlaneWidget2.h"
 #include "vtkInformation.h"
 #include "vtkJPEGReader.h"
+#include "vtkMapper.h"
 #include "vtkMath.h"
+#include "vtkMatrix4x4.h"
 #include "vtkObjectFactory.h"
 #include "vtkOpenGLRenderer.h"
 #include "vtkPVDataRepresentation.h"
@@ -33,15 +40,21 @@
 #include "vtkPlaneCollection.h"
 #include "vtkPlaneSource.h"
 #include "vtkPointHandleRepresentation3D.h"
+#include "vtkPolyData.h"
 #include "vtkPolyDataMapper.h"
-#include "vtkProperty.h"
 #include "vtkProp.h"
 #include "vtkPropCollection.h"
+#include "vtkProperty.h"
 #include "vtkQWidgetRepresentation.h"
 #include "vtkQWidgetWidget.h"
 #include "vtkRenderWindowInteractor.h"
 #include "vtkSMPropertyHelper.h"
+#include "vtkSMProxy.h"
+#include "vtkSMProxyIterator.h"
 #include "vtkSMRepresentationProxy.h"
+#include "vtkSMSessionProxyManager.h"
+#include "vtkSMSourceProxy.h"
+#include "vtkSMUncheckedPropertyHelper.h"
 #include "vtkSMViewProxy.h"
 #include "vtkSelection.h"
 #include "vtkSelectionNode.h"
@@ -121,6 +134,507 @@ vtkPVDataRepresentation* FindRepresentation(vtkProp* prop, vtkView* view)
   }
   return nullptr;
 }
+
+enum class PlaneDragMode
+{
+  None = 0,
+  Move,
+  Rotate
+};
+
+bool GetParaViewPlaneInfo(vtk3DWidgetRepresentation* widgetRep, double origin[3],
+  double normal[3], double bounds[6], bool& hasBounds, vtkMTimeType& mtime, bool& visible)
+{
+  if (!widgetRep)
+  {
+    return false;
+  }
+
+  vtkAbstractWidget* widget = widgetRep->GetWidget();
+  if (vtkImplicitPlaneWidget2::SafeDownCast(widget))
+  {
+    auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widgetRep->GetRepresentation());
+    if (!rep)
+    {
+      return false;
+    }
+    rep->GetOrigin(origin);
+    rep->GetNormal(normal);
+    mtime = rep->GetMTime();
+    if (vtkPlane* plane = rep->GetUnderlyingPlane())
+    {
+      mtime = std::max(mtime, plane->GetMTime());
+    }
+    visible = rep->GetVisibility() != 0;
+    const double* wb = rep->GetWidgetBounds();
+    hasBounds = wb && vtkMath::AreBoundsInitialized(wb) &&
+      ((wb[1] - wb[0]) > 0.0 || (wb[3] - wb[2]) > 0.0 || (wb[5] - wb[4]) > 0.0);
+    if (hasBounds)
+    {
+      std::copy(wb, wb + 6, bounds);
+    }
+    return true;
+  }
+
+  if (vtkDisplaySizedImplicitPlaneWidget::SafeDownCast(widget))
+  {
+    auto* rep =
+      vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widgetRep->GetRepresentation());
+    if (!rep)
+    {
+      return false;
+    }
+    rep->GetOrigin(origin);
+    rep->GetNormal(normal);
+    mtime = rep->GetMTime();
+    if (vtkPlane* plane = rep->GetUnderlyingPlane())
+    {
+      mtime = std::max(mtime, plane->GetMTime());
+    }
+    visible = rep->GetVisibility() != 0;
+    const double* wb = rep->GetWidgetBounds();
+    hasBounds = wb && vtkMath::AreBoundsInitialized(wb) &&
+      ((wb[1] - wb[0]) > 0.0 || (wb[3] - wb[2]) > 0.0 || (wb[5] - wb[4]) > 0.0);
+    if (hasBounds)
+    {
+      std::copy(wb, wb + 6, bounds);
+    }
+    return true;
+  }
+
+  return false;
+}
+
+void SetParaViewPlaneInfo(
+  vtk3DWidgetRepresentation* widgetRep, const double origin[3], const double normal[3])
+{
+  if (!widgetRep)
+  {
+    return;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widgetRep->GetRepresentation()))
+  {
+    rep->SetOrigin(const_cast<double*>(origin));
+    rep->SetNormal(const_cast<double*>(normal));
+    rep->BuildRepresentation();
+  }
+  else if (auto* dsRep =
+             vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widgetRep->GetRepresentation()))
+  {
+    dsRep->SetOrigin(const_cast<double*>(origin));
+    dsRep->SetNormal(const_cast<double*>(normal));
+    dsRep->BuildRepresentation();
+  }
+}
+
+bool GetXRPlaneOriginNormal(vtkAbstractWidget* widget, double origin[3], double normal[3])
+{
+  if (!widget)
+  {
+    return false;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    rep->GetOrigin(origin);
+    rep->GetNormal(normal);
+    return true;
+  }
+  if (auto* dsRep =
+        vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    dsRep->GetOrigin(origin);
+    dsRep->GetNormal(normal);
+    return true;
+  }
+  return false;
+}
+
+void SetXRPlaneOriginNormal(
+  vtkAbstractWidget* widget, const double origin[3], const double normal[3])
+{
+  if (!widget)
+  {
+    return;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    rep->SetOrigin(const_cast<double*>(origin));
+    rep->SetNormal(const_cast<double*>(normal));
+    rep->Modified();
+    rep->BuildRepresentation();
+  }
+  else if (auto* dsRep =
+             vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    dsRep->SetOrigin(const_cast<double*>(origin));
+    dsRep->SetNormal(const_cast<double*>(normal));
+    dsRep->Modified();
+    dsRep->BuildRepresentation();
+  }
+}
+
+vtkMTimeType GetXRPlaneMTime(vtkAbstractWidget* widget)
+{
+  if (!widget)
+  {
+    return 0;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    vtkMTimeType mtime = rep->GetMTime();
+    if (vtkPlane* plane = rep->GetUnderlyingPlane())
+    {
+      mtime = std::max(mtime, plane->GetMTime());
+    }
+    return mtime;
+  }
+  if (auto* dsRep =
+        vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    vtkMTimeType mtime = dsRep->GetMTime();
+    if (vtkPlane* plane = dsRep->GetUnderlyingPlane())
+    {
+      mtime = std::max(mtime, plane->GetMTime());
+    }
+    return mtime;
+  }
+  return widget->GetRepresentation() ? widget->GetRepresentation()->GetMTime() : 0;
+}
+
+void SetPlaneWidgetHighlight(vtkAbstractWidget* widget, PlaneDragMode mode)
+{
+  if (!widget)
+  {
+    return;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    int state = vtkImplicitPlaneRepresentation::Outside;
+    if (mode == PlaneDragMode::Move)
+    {
+      state = vtkImplicitPlaneRepresentation::MovingOrigin;
+    }
+    else if (mode == PlaneDragMode::Rotate)
+    {
+      state = vtkImplicitPlaneRepresentation::Rotating;
+    }
+    rep->SetInteractionState(state);
+    rep->SetRepresentationState(state);
+  }
+  else if (auto* dsRep =
+             vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    int state = vtkDisplaySizedImplicitPlaneRepresentation::Outside;
+    if (mode == PlaneDragMode::Move)
+    {
+      state = vtkDisplaySizedImplicitPlaneRepresentation::MovingOrigin;
+    }
+    else if (mode == PlaneDragMode::Rotate)
+    {
+      state = vtkDisplaySizedImplicitPlaneRepresentation::Rotating;
+    }
+    dsRep->SetInteractionState(state);
+    dsRep->SetRepresentationState(state);
+  }
+}
+
+void SetPlaneWidgetSnapToAxes(vtkAbstractWidget* widget, bool snap)
+{
+  if (!widget)
+  {
+    return;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    rep->SetSnapToAxes(snap);
+  }
+  else if (auto* dsRep =
+             vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    dsRep->SetSnapToAxes(snap);
+  }
+}
+
+bool IsTouchingPlaneWidget(vtkAbstractWidget* widget, vtkEventDataDevice3D* edd)
+{
+  if (!widget || !widget->GetEnabled() || !edd)
+  {
+    return false;
+  }
+  if (auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    rep->SetInteractionState(vtkImplicitPlaneRepresentation::Moving);
+    const int state =
+      rep->ComputeComplexInteractionState(widget->GetInteractor(), widget, vtkWidgetEvent::Select3D, edd);
+    return state != vtkImplicitPlaneRepresentation::Outside;
+  }
+  if (auto* dsRep =
+        vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation()))
+  {
+    dsRep->SetInteractionState(vtkDisplaySizedImplicitPlaneRepresentation::Moving);
+    const int state = dsRep->ComputeComplexInteractionState(
+      widget->GetInteractor(), widget, vtkWidgetEvent::Select3D, edd);
+    return state != vtkDisplaySizedImplicitPlaneRepresentation::Outside;
+  }
+  return false;
+}
+
+struct PlaneWidgetActors
+{
+  vtkActor* PlaneActor = nullptr;
+  vtkActor* EdgesActor = nullptr;
+  vtkActor* ConeActor = nullptr;
+  vtkActor* LineActor = nullptr;
+  vtkActor* ConeActor2 = nullptr;
+  vtkActor* SphereActor = nullptr;
+};
+
+bool GetPlaneWidgetActors(vtkAbstractWidget* widget, PlaneWidgetActors& out)
+{
+  out = {};
+  if (!widget || !widget->GetEnabled() || !widget->GetRepresentation())
+  {
+    return false;
+  }
+
+  auto* widgetRep = widget->GetRepresentation();
+  widgetRep->BuildRepresentation();
+  vtkNew<vtkPropCollection> actors;
+  widgetRep->GetActors(actors);
+
+  const auto actorAt = [&](int idx) -> vtkActor*
+  {
+    return vtkActor::SafeDownCast(actors->GetItemAsObject(idx));
+  };
+
+  if (vtkImplicitPlaneRepresentation::SafeDownCast(widgetRep))
+  {
+    // GetActors() exposes outline (0), plane surface (1), frame edges (2),
+    // positive cone (3), normal line (4), negative cone (5), center sphere (6).
+    if (actors->GetNumberOfItems() < 7)
+    {
+      return false;
+    }
+    out.PlaneActor = actorAt(1);
+    out.EdgesActor = actorAt(2);
+    out.ConeActor = actorAt(3);
+    out.LineActor = actorAt(4);
+    out.ConeActor2 = actorAt(5);
+    out.SphereActor = actorAt(6);
+    return true;
+  }
+
+  if (vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(widgetRep))
+  {
+    // GetActors() exposes outline (0), disk plane (1), disk edges (2), intersection edges (3),
+    // positive cone (4), normal line (5), negative cone (6), center sphere (7).
+    if (actors->GetNumberOfItems() < 8)
+    {
+      return false;
+    }
+    out.PlaneActor = actorAt(1);
+    out.EdgesActor = actorAt(2);
+    out.ConeActor = actorAt(4);
+    out.LineActor = actorAt(5);
+    out.ConeActor2 = actorAt(6);
+    out.SphereActor = actorAt(7);
+    return true;
+  }
+
+  return false;
+}
+
+vtkPolyData* GetUpdatedActorPolyData(vtkActor* actor)
+{
+  vtkMapper* mapper = actor ? actor->GetMapper() : nullptr;
+  if (!mapper)
+  {
+    return nullptr;
+  }
+  mapper->Update();
+  return vtkPolyData::SafeDownCast(mapper->GetInput());
+}
+
+void TransformActorPoint(vtkActor* actor, const double inPt[3], double outPt[3])
+{
+  if (actor && actor->GetMatrix())
+  {
+    const double in[4] = { inPt[0], inPt[1], inPt[2], 1.0 };
+    double out[4] = {};
+    actor->GetMatrix()->MultiplyPoint(in, out);
+    std::copy(out, out + 3, outPt);
+  }
+  else
+  {
+    std::copy(inPt, inPt + 3, outPt);
+  }
+}
+
+void RayToSegmentClosest(const double rayOrigin[3], const double rayDir[3],
+  const double segA[3], const double segB[3], double& rayDist, double& perpDist)
+{
+  const double e[3] = { segB[0] - segA[0], segB[1] - segA[1], segB[2] - segA[2] };
+  const double w[3] = { rayOrigin[0] - segA[0], rayOrigin[1] - segA[1], rayOrigin[2] - segA[2] };
+  const double b = vtkMath::Dot(rayDir, e);
+  const double c = vtkMath::Dot(e, e);
+  const double f = vtkMath::Dot(rayDir, w);
+  const double g = vtkMath::Dot(e, w);
+  const double denom = c - b * b;
+
+  double u = 0.0;
+  double t = 0.0;
+  if (c <= 1e-18)
+  {
+    u = 0.0;
+    t = std::max(0.0, -f);
+  }
+  else
+  {
+    u = denom > 1e-18 ? std::clamp((g - b * f) / denom, 0.0, 1.0) : 0.0;
+    t = b * u - f;
+    if (t < 0.0)
+    {
+      t = 0.0;
+      u = std::clamp(g / c, 0.0, 1.0);
+    }
+  }
+
+  const double diff[3] = {
+    (rayOrigin[0] + t * rayDir[0]) - (segA[0] + u * e[0]),
+    (rayOrigin[1] + t * rayDir[1]) - (segA[1] + u * e[1]),
+    (rayOrigin[2] + t * rayDir[2]) - (segA[2] + u * e[2]),
+  };
+  rayDist = t;
+  perpDist = vtkMath::Norm(diff);
+}
+
+bool PointInConvexPolygon3D(const double pt[3], const std::vector<std::array<double, 3>>& verts,
+  const double planeNormal[3], double margin)
+{
+  if (verts.size() < 3)
+  {
+    return false;
+  }
+  bool allPos = true;
+  bool allNeg = true;
+  const std::size_t n = verts.size();
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    const auto& a = verts[i];
+    const auto& b = verts[(i + 1) % n];
+    const double e[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+    const double len = vtkMath::Norm(e);
+    if (len <= 1e-12)
+    {
+      continue;
+    }
+    const double v[3] = { pt[0] - a[0], pt[1] - a[1], pt[2] - a[2] };
+    double c[3];
+    vtkMath::Cross(e, v, c);
+    const double signedDist = vtkMath::Dot(c, planeNormal) / len;
+    if (signedDist < -margin)
+    {
+      allPos = false;
+    }
+    if (signedDist > margin)
+    {
+      allNeg = false;
+    }
+  }
+  return allPos || allNeg;
+}
+
+void CopyImplicitPlaneAppearance(
+  vtkImplicitPlaneRepresentation* src, vtkImplicitPlaneRepresentation* dst, bool snapToAxes)
+{
+  if (!dst)
+  {
+    return;
+  }
+  dst->SetSnapToAxes(snapToAxes);
+  if (!src)
+  {
+    return;
+  }
+  dst->SetPlaceFactor(src->GetPlaceFactor());
+  dst->SetHandleSize(src->GetHandleSize());
+  dst->SetDrawPlane(src->GetDrawPlane());
+  dst->SetDrawOutline(src->GetDrawOutline());
+  dst->SetTubing(src->GetTubing());
+  dst->SetOutlineTranslation(src->GetOutlineTranslation());
+  dst->SetOutsideBounds(src->GetOutsideBounds());
+  dst->SetForegroundColor(src->GetPlaneProperty()->GetColor());
+  dst->SetHandleColor(src->GetEdgesProperty()->GetColor());
+  dst->SetInteractionColor(src->GetSelectedPlaneProperty()->GetColor());
+  dst->SetEdgeColor(src->GetEdgesProperty()->GetColor());
+  dst->GetPlaneProperty()->DeepCopy(src->GetPlaneProperty());
+  dst->GetSelectedPlaneProperty()->DeepCopy(src->GetSelectedPlaneProperty());
+  dst->GetOutlineProperty()->DeepCopy(src->GetOutlineProperty());
+  dst->GetSelectedOutlineProperty()->DeepCopy(src->GetSelectedOutlineProperty());
+  dst->GetEdgesProperty()->DeepCopy(src->GetEdgesProperty());
+  dst->GetNormalProperty()->DeepCopy(src->GetNormalProperty());
+  dst->GetSelectedNormalProperty()->DeepCopy(src->GetSelectedNormalProperty());
+  dst->ConstrainToWidgetBoundsOff();
+  dst->SetCropPlaneToBoundingBox(false);
+}
+
+void ApplyUncheckedPlaneToFilters(vtkSMViewProxy* view)
+{
+  if (!view || !view->GetSessionProxyManager())
+  {
+    return;
+  }
+
+  vtkNew<vtkSMProxyIterator> iter;
+  iter->SetSessionProxyManager(view->GetSessionProxyManager());
+  iter->Begin("sources");
+  for (; !iter->IsAtEnd(); iter->Next())
+  {
+    auto* sourceProxy = vtkSMSourceProxy::SafeDownCast(iter->GetProxy());
+    if (!sourceProxy)
+    {
+      continue;
+    }
+    bool updatedFilter = false;
+    for (const char* propName : { "ClipFunction", "CutFunction", "SliceFunction", "Plane" })
+    {
+      vtkSMProxy* planeProxy =
+        vtkSMPropertyHelper(sourceProxy, propName, /*quiet=*/true).GetAsProxy();
+      if (!planeProxy || !planeProxy->GetProperty("Origin") || !planeProxy->GetProperty("Normal"))
+      {
+        continue;
+      }
+      const std::vector<double> uncheckedOrigin =
+        vtkSMUncheckedPropertyHelper(planeProxy, "Origin", /*quiet=*/true).GetDoubleArray();
+      const std::vector<double> checkedOrigin =
+        vtkSMPropertyHelper(planeProxy, "Origin", /*quiet=*/true).GetDoubleArray();
+      const std::vector<double> uncheckedNormal =
+        vtkSMUncheckedPropertyHelper(planeProxy, "Normal", /*quiet=*/true).GetDoubleArray();
+      const std::vector<double> checkedNormal =
+        vtkSMPropertyHelper(planeProxy, "Normal", /*quiet=*/true).GetDoubleArray();
+      bool changed = false;
+      if (uncheckedOrigin.size() == 3 && uncheckedOrigin != checkedOrigin)
+      {
+        vtkSMPropertyHelper(planeProxy, "Origin").Set(uncheckedOrigin.data(), 3);
+        changed = true;
+      }
+      if (uncheckedNormal.size() == 3 && uncheckedNormal != checkedNormal)
+      {
+        vtkSMPropertyHelper(planeProxy, "Normal").Set(uncheckedNormal.data(), 3);
+        changed = true;
+      }
+      if (changed)
+      {
+        planeProxy->UpdateVTKObjects();
+        updatedFilter = true;
+      }
+    }
+    if (updatedFilter)
+    {
+      sourceProxy->UpdateVTKObjects();
+    }
+  }
+}
 }
 
 //----------------------------------------------------------------------------
@@ -129,12 +643,19 @@ struct vtkPVXRInterfaceWidgets::vtkInternals
   struct RemoteCropInteraction
   {
     bool Active = false;
-    int InteractionState = vtkImplicitPlaneRepresentation::Outside;
-    vtkImplicitPlaneWidget2* Widget = nullptr;
+    PlaneDragMode Mode = PlaneDragMode::None;
+    vtkAbstractWidget* Widget = nullptr;
     double RayDistance = 0.0;
+    double AnchorYawRadians = 0.0;
+    double Stick[2] = { 0.0, 0.0 };
     double LastDepthEventTime = 0.0;
-    double LastRayPosition[3] = {};
-    double LastWorldOrientation[4] = {};
+    double BasePlaneOrigin[3] = { 0.0, 0.0, 0.0 };
+    double BasePlaneNormal[3] = { 0.0, 0.0, 1.0 };
+    double BaseOriginOffset[3] = { 0.0, 0.0, 0.0 };
+    double LastWorldPosition[3] = { 0.0, 0.0, 0.0 };
+    double LastWorldDirection[3] = { 0.0, 0.0, -1.0 };
+    double LastWorldOrientation[4] = { 0.0, 0.0, 0.0, 1.0 };
+    vtkNew<vtkMatrix4x4> BaseControllerRotationInverse;
   };
 
   vtkNew<vtkVRPanelWidget> NavWidget;
@@ -161,6 +682,22 @@ struct vtkPVXRInterfaceWidgets::vtkInternals
   vtkSmartPointer<vtkImplicitPlaneWidget2> SectionPlane;
   double SectionPlaneSize = 0.0;
   vtkPVXRInterfaceWidgets::SectionPlaneCallback SectionPlaneChanged;
+  bool SuppressParaViewPlaneWidget = false;
+
+  void ClearInteractionForWidget(vtkAbstractWidget* widget)
+  {
+    if (!widget)
+    {
+      return;
+    }
+    for (auto& interaction : this->RemoteCropInteractions)
+    {
+      if (interaction.Widget == widget)
+      {
+        interaction = {};
+      }
+    }
+  }
 };
 
 //----------------------------------------------------------------------------
@@ -464,17 +1001,9 @@ bool vtkPVXRInterfaceWidgets::HandleRemoteCropPlaneSelect(
       return false;
     }
     this->UpdateRemoteCropPlaneInteraction(edd);
-    vtkImplicitPlaneWidget2* widget = interaction.Widget;
-    auto* representation = widget
-      ? vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation())
-      : nullptr;
-    interaction.Active = false;
-    interaction.LastDepthEventTime = 0.0;
-    if (representation)
-    {
-      representation->SetInteractionState(vtkImplicitPlaneRepresentation::Outside);
-      representation->SetRepresentationState(vtkImplicitPlaneRepresentation::Outside);
-    }
+    vtkAbstractWidget* widget = interaction.Widget;
+    interaction = {};
+    SetPlaneWidgetHighlight(widget, PlaneDragMode::None);
     if (widget)
     {
       widget->InvokeEvent(vtkCommand::EndInteractionEvent, nullptr);
@@ -486,7 +1015,7 @@ bool vtkPVXRInterfaceWidgets::HandleRemoteCropPlaneSelect(
     return interaction.Active;
   }
   interaction = {};
-  const std::vector<vtkImplicitPlaneWidget2*> planes = this->GetRayDraggablePlanes();
+  const std::vector<vtkAbstractWidget*> planes = this->GetRayDraggablePlanes();
 
   double rayOrigin[3];
   double rayDirection[3];
@@ -499,19 +1028,9 @@ bool vtkPVXRInterfaceWidgets::HandleRemoteCropPlaneSelect(
 
   // Preserve the widget's native origin and rotation-handle interactions when
   // the controller is physically touching one of its components.
-  for (vtkImplicitPlaneWidget2* widget : planes)
+  for (vtkAbstractWidget* widget : planes)
   {
-    auto* representation =
-      vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation());
-    if (!representation || !widget->GetEnabled())
-    {
-      continue;
-    }
-
-    representation->SetInteractionState(vtkImplicitPlaneRepresentation::Moving);
-    const int state = representation->ComputeComplexInteractionState(
-      widget->GetInteractor(), widget, vtkWidgetEvent::Select3D, edd);
-    if (state != vtkImplicitPlaneRepresentation::Outside)
+    if (IsTouchingPlaneWidget(widget, edd))
     {
       if (touchingWidget)
       {
@@ -521,105 +1040,366 @@ bool vtkPVXRInterfaceWidgets::HandleRemoteCropPlaneSelect(
     }
   }
 
-  // The native 3D widget picker only tests the controller position. Pick the
-  // visible handles explicitly so the center sphere and frame translate the
-  // plane, while only the front and back cones rotate it.
   double worldOrientation[4];
   edd->GetWorldOrientation(worldOrientation);
-  double nearestDistance = std::numeric_limits<double>::max();
-  double nearestRayMiss = std::numeric_limits<double>::max();
-  vtkImplicitPlaneWidget2* nearestWidget = nullptr;
-  int nearestState = vtkImplicitPlaneRepresentation::Outside;
-  for (vtkImplicitPlaneWidget2* widget : planes)
+  double physicalScale = 1.0;
+  if (this->Helper && this->Helper->GetRenderer())
   {
-    auto* representation =
-      vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation());
-    if (!representation || !widget->GetEnabled())
+    if (auto* rw = vtkVRRenderWindow::SafeDownCast(this->Helper->GetRenderer()->GetVTKWindow()))
+    {
+      if (rw->GetPhysicalScale() > 0.0)
+      {
+        physicalScale = rw->GetPhysicalScale();
+      }
+    }
+  }
+
+  double nearestDistance = std::numeric_limits<double>::max();
+  int nearestTier = std::numeric_limits<int>::max();
+  double nearestRayMiss = std::numeric_limits<double>::max();
+  vtkAbstractWidget* nearestWidget = nullptr;
+  PlaneDragMode nearestMode = PlaneDragMode::None;
+  for (vtkAbstractWidget* widget : planes)
+  {
+    PlaneWidgetActors parts;
+    double planeOrigin[3] = {};
+    double planeNormal[3] = {};
+    if (!GetPlaneWidgetActors(widget, parts) ||
+      !GetXRPlaneOriginNormal(widget, planeOrigin, planeNormal) ||
+      vtkMath::Normalize(planeNormal) == 0.0)
     {
       continue;
     }
 
-    representation->BuildRepresentation();
-    vtkNew<vtkPropCollection> actors;
-    representation->GetActors(actors);
-    if (actors->GetNumberOfItems() < 7)
+    double handleRadius = 0.0;
+    if (vtkPolyData* spherePoly = GetUpdatedActorPolyData(parts.SphereActor))
     {
-      continue;
+      const vtkIdType numPts = spherePoly->GetNumberOfPoints();
+      for (vtkIdType i = 0; i < numPts; ++i)
+      {
+        double pt[3];
+        TransformActorPoint(parts.SphereActor, spherePoly->GetPoint(i), pt);
+        handleRadius =
+          std::max(handleRadius, std::sqrt(vtkMath::Distance2BetweenPoints(pt, planeOrigin)));
+      }
+    }
+    if (handleRadius <= 0.0)
+    {
+      handleRadius = 0.025 * physicalScale;
     }
 
-    const auto considerPick =
-      [&](vtkCellPicker* picker, int interactionState)
+    std::vector<std::array<double, 3>> borderVerts;
+    double planeExtent = 0.0;
+    if (vtkPolyData* planePoly = GetUpdatedActorPolyData(parts.PlaneActor))
     {
-      if (!picker->Pick3DRay(rayOrigin, worldOrientation, this->Helper->GetRenderer()))
+      if (planePoly->GetNumberOfCells() == 1)
+      {
+        vtkNew<vtkIdList> cellPtIds;
+        planePoly->GetCellPoints(0, cellPtIds);
+        const vtkIdType nVerts = cellPtIds->GetNumberOfIds();
+        borderVerts.reserve(nVerts);
+        for (vtkIdType i = 0; i < nVerts; ++i)
+        {
+          double pt[3];
+          TransformActorPoint(parts.PlaneActor, planePoly->GetPoint(cellPtIds->GetId(i)), pt);
+          borderVerts.push_back({ pt[0], pt[1], pt[2] });
+          planeExtent =
+            std::max(planeExtent, std::sqrt(vtkMath::Distance2BetweenPoints(pt, planeOrigin)));
+        }
+      }
+      else
+      {
+        const vtkIdType numPts = planePoly->GetNumberOfPoints();
+        for (vtkIdType i = 0; i < numPts; ++i)
+        {
+          double pt[3];
+          TransformActorPoint(parts.PlaneActor, planePoly->GetPoint(i), pt);
+          planeExtent =
+            std::max(planeExtent, std::sqrt(vtkMath::Distance2BetweenPoints(pt, planeOrigin)));
+        }
+      }
+    }
+    if (planeExtent <= 0.0 && parts.PlaneActor)
+    {
+      const double* bnds = parts.PlaneActor->GetBounds();
+      if (bnds && vtkMath::AreBoundsInitialized(bnds))
+      {
+        const double dx = bnds[1] - bnds[0];
+        const double dy = bnds[3] - bnds[2];
+        const double dz = bnds[5] - bnds[4];
+        planeExtent = 0.5 * std::sqrt(dx * dx + dy * dy + dz * dz);
+      }
+    }
+    if (planeExtent <= 0.0)
+    {
+      planeExtent = 0.5 * physicalScale;
+    }
+
+    double sMin = 0.0;
+    double sMax = 0.0;
+    for (vtkActor* arrowActor : { parts.LineActor, parts.ConeActor, parts.ConeActor2 })
+    {
+      vtkPolyData* poly = GetUpdatedActorPolyData(arrowActor);
+      if (!poly)
+      {
+        continue;
+      }
+      const vtkIdType numPts = poly->GetNumberOfPoints();
+      for (vtkIdType i = 0; i < numPts; ++i)
+      {
+        double pt[3];
+        TransformActorPoint(arrowActor, poly->GetPoint(i), pt);
+        double rel[3];
+        vtkMath::Subtract(pt, planeOrigin, rel);
+        const double s = vtkMath::Dot(rel, planeNormal);
+        sMin = std::min(sMin, s);
+        sMax = std::max(sMax, s);
+      }
+    }
+
+    int bestTier = std::numeric_limits<int>::max();
+    double bestDist = std::numeric_limits<double>::max();
+    double bestMiss = std::numeric_limits<double>::max();
+    PlaneDragMode bestMode = PlaneDragMode::None;
+
+    const auto considerWidgetHit = [&](double dist, double miss, int tier, PlaneDragMode mode)
+    {
+      if (dist < 0.0 || tier > bestTier)
       {
         return;
       }
-
-      double pickPosition[3];
-      picker->GetPickPosition(pickPosition);
-      double pickOffset[3];
-      vtkMath::Subtract(pickPosition, rayOrigin, pickOffset);
-      const double distance = vtkMath::Dot(pickOffset, rayDirection);
-      double closestRayPosition[3] = { rayOrigin[0] + distance * rayDirection[0],
-        rayOrigin[1] + distance * rayDirection[1],
-        rayOrigin[2] + distance * rayDirection[2] };
-      double missOffset[3];
-      vtkMath::Subtract(pickPosition, closestRayPosition, missOffset);
-      const double rayMiss = vtkMath::Norm(missOffset);
-      if (distance > 0.0 &&
-        (rayMiss < nearestRayMiss - 1e-6 ||
-          (std::abs(rayMiss - nearestRayMiss) <= 1e-6 && distance < nearestDistance)))
+      if (tier < bestTier || bestMode == PlaneDragMode::None)
       {
-        nearestDistance = distance;
-        nearestRayMiss = rayMiss;
-        nearestWidget = widget;
-        nearestState = interactionState;
+        bestTier = tier;
+        bestDist = dist;
+        bestMiss = miss;
+        bestMode = mode;
+        return;
+      }
+      bool better = false;
+      if (std::abs(dist - bestDist) <= 2.0 * handleRadius)
+      {
+        if (miss < bestMiss - 1e-6)
+        {
+          better = true;
+        }
+        else if (std::abs(miss - bestMiss) <= 1e-6 &&
+          mode == PlaneDragMode::Move && bestMode != PlaneDragMode::Move)
+        {
+          better = true;
+        }
+      }
+      else if (dist < bestDist)
+      {
+        better = true;
+      }
+      if (better)
+      {
+        bestTier = tier;
+        bestDist = dist;
+        bestMiss = miss;
+        bestMode = mode;
       }
     };
 
-    // GetActors() exposes outline, plane, frame edges, positive cone, normal
-    // line, negative cone, then the center sphere.
-    vtkNew<vtkCellPicker> framePicker;
-    framePicker->PickFromListOn();
-    framePicker->SetTolerance(0.005);
-    framePicker->AddPickList(vtkProp::SafeDownCast(actors->GetItemAsObject(2)));
-    considerPick(framePicker, vtkImplicitPlaneRepresentation::MovingOutline);
+    const double minBase = std::min(0.015 * physicalScale, 0.12 * planeExtent);
+    const double maxRotR = std::max(minBase, 0.16 * planeExtent);
+    const double maxMoveR = std::max(minBase, 0.18 * planeExtent);
+    const double maxBorderR = std::max(minBase, 0.14 * planeExtent);
 
-    vtkNew<vtkCellPicker> spherePicker;
-    spherePicker->PickFromListOn();
-    spherePicker->SetTolerance(0.005);
-    spherePicker->AddPickList(vtkProp::SafeDownCast(actors->GetItemAsObject(6)));
-    considerPick(spherePicker, vtkImplicitPlaneRepresentation::MovingOrigin);
+    // 1. Center sphere (Move)
+    {
+      double toOrigin[3];
+      vtkMath::Subtract(planeOrigin, rayOrigin, toOrigin);
+      const double t = vtkMath::Dot(toOrigin, rayDirection);
+      if (t >= 0.0)
+      {
+        const double closestOnRay[3] = {
+          rayOrigin[0] + t * rayDirection[0],
+          rayOrigin[1] + t * rayDirection[1],
+          rayOrigin[2] + t * rayDirection[2],
+        };
+        const double perp = std::sqrt(vtkMath::Distance2BetweenPoints(closestOnRay, planeOrigin));
+        const double sphereR =
+          std::min(maxMoveR, std::max(std::max(1.8 * handleRadius, 0.015 * t), minBase));
+        if (perp <= sphereR)
+        {
+          considerWidgetHit(t, perp, 0, PlaneDragMode::Move);
+        }
+      }
+    }
 
-    vtkNew<vtkCellPicker> rotationPicker;
-    rotationPicker->PickFromListOn();
-    rotationPicker->SetTolerance(0.005);
-    rotationPicker->AddPickList(vtkProp::SafeDownCast(actors->GetItemAsObject(3)));
-    rotationPicker->AddPickList(vtkProp::SafeDownCast(actors->GetItemAsObject(5)));
-    considerPick(rotationPicker, vtkImplicitPlaneRepresentation::Rotating);
+    // 2. Plane border edges (Move)
+    if (borderVerts.size() >= 3)
+    {
+      const std::size_t n = borderVerts.size();
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        double t = 0.0;
+        double perp = 0.0;
+        RayToSegmentClosest(rayOrigin, rayDirection, borderVerts[i].data(),
+          borderVerts[(i + 1) % n].data(), t, perp);
+        if (t >= 0.0)
+        {
+          const double borderR =
+            std::min(maxBorderR, std::max(std::max(1.6 * handleRadius, 0.02 * t), minBase));
+          if (perp <= borderR)
+          {
+            considerWidgetHit(t, perp, 0, PlaneDragMode::Move);
+          }
+        }
+      }
+    }
+    else
+    {
+      const double denom = vtkMath::Dot(rayDirection, planeNormal);
+      if (std::abs(denom) > 1e-6)
+      {
+        double toOrigin[3];
+        vtkMath::Subtract(planeOrigin, rayOrigin, toOrigin);
+        const double t = vtkMath::Dot(toOrigin, planeNormal) / denom;
+        if (t >= 0.0)
+        {
+          const double hitPoint[3] = {
+            rayOrigin[0] + t * rayDirection[0],
+            rayOrigin[1] + t * rayDirection[1],
+            rayOrigin[2] + t * rayDirection[2],
+          };
+          const double r = std::sqrt(vtkMath::Distance2BetweenPoints(hitPoint, planeOrigin));
+          const double diff = std::abs(r - planeExtent);
+          const double borderR =
+            std::min(maxBorderR, std::max(std::max(1.6 * handleRadius, 0.02 * t), minBase));
+          if (diff <= borderR)
+          {
+            considerWidgetHit(t, diff, 0, PlaneDragMode::Move);
+          }
+        }
+      }
+    }
+
+    // 3. Normal arrow shaft and cones (Rotate)
+    {
+      const double rClear =
+        std::min(1.5 * handleRadius, 0.25 * std::max(std::abs(sMin), std::abs(sMax)));
+      const auto testNormalSegment = [&](double sStart, double sEnd)
+      {
+        const double segA[3] = {
+          planeOrigin[0] + sStart * planeNormal[0],
+          planeOrigin[1] + sStart * planeNormal[1],
+          planeOrigin[2] + sStart * planeNormal[2],
+        };
+        const double segB[3] = {
+          planeOrigin[0] + sEnd * planeNormal[0],
+          planeOrigin[1] + sEnd * planeNormal[1],
+          planeOrigin[2] + sEnd * planeNormal[2],
+        };
+        double t = 0.0;
+        double perp = 0.0;
+        RayToSegmentClosest(rayOrigin, rayDirection, segA, segB, t, perp);
+        if (t >= 0.0)
+        {
+          const double rotR =
+            std::min(maxRotR, std::max(std::max(1.8 * handleRadius, 0.015 * t), minBase));
+          if (perp <= rotR)
+          {
+            considerWidgetHit(t, perp, 0, PlaneDragMode::Rotate);
+          }
+        }
+      };
+      if (sMax > rClear)
+      {
+        testNormalSegment(rClear, sMax);
+      }
+      if (sMin < -rClear)
+      {
+        testNormalSegment(-rClear, sMin);
+      }
+    }
+
+    // 4. Plane interior surface (Move)
+    {
+      const double denom = vtkMath::Dot(rayDirection, planeNormal);
+      if (std::abs(denom) > 1e-6)
+      {
+        double toOrigin[3];
+        vtkMath::Subtract(planeOrigin, rayOrigin, toOrigin);
+        const double t = vtkMath::Dot(toOrigin, planeNormal) / denom;
+        if (t >= 0.0)
+        {
+          const double hitPoint[3] = {
+            rayOrigin[0] + t * rayDirection[0],
+            rayOrigin[1] + t * rayDirection[1],
+            rayOrigin[2] + t * rayDirection[2],
+          };
+          const double borderMargin =
+            std::min(maxBorderR, std::max(std::max(1.2 * handleRadius, 0.015 * t), minBase));
+          const bool inside = borderVerts.size() >= 3
+            ? PointInConvexPolygon3D(hitPoint, borderVerts, planeNormal, borderMargin)
+            : (std::sqrt(vtkMath::Distance2BetweenPoints(hitPoint, planeOrigin)) <=
+                planeExtent + borderMargin);
+          if (inside)
+          {
+            considerWidgetHit(t, 0.0, 1, PlaneDragMode::Move);
+          }
+        }
+      }
+    }
+
+    if (bestMode != PlaneDragMode::None)
+    {
+      const bool closerDist = bestDist < nearestDistance - 1e-6;
+      const bool sameDistBetterTier =
+        std::abs(bestDist - nearestDistance) <= 1e-6 && bestTier < nearestTier;
+      const bool sameDistSameTierBetterMiss =
+        std::abs(bestDist - nearestDistance) <= 1e-6 && bestTier == nearestTier &&
+        bestMiss < nearestRayMiss;
+      if (closerDist || sameDistBetterTier || sameDistSameTierBetterMiss)
+      {
+        nearestDistance = bestDist;
+        nearestTier = bestTier;
+        nearestRayMiss = bestMiss;
+        nearestWidget = widget;
+        nearestMode = bestMode;
+      }
+    }
   }
 
-  if (!nearestWidget)
+  if (!nearestWidget ||
+    !GetXRPlaneOriginNormal(
+      nearestWidget, interaction.BasePlaneOrigin, interaction.BasePlaneNormal))
   {
     return false;
   }
 
   interaction.Active = true;
-  interaction.InteractionState = nearestState;
+  interaction.Mode = nearestMode;
   interaction.Widget = nearestWidget;
-  interaction.RayDistance = nearestDistance;
+  interaction.RayDistance = std::max(0.0, nearestDistance);
+  interaction.AnchorYawRadians = 0.0;
+  interaction.Stick[0] = 0.0;
+  interaction.Stick[1] = 0.0;
   interaction.LastDepthEventTime = vtkTimerLog::GetUniversalTime();
-  for (int i = 0; i < 3; ++i)
-  {
-    interaction.LastRayPosition[i] =
-      rayOrigin[i] + interaction.RayDistance * rayDirection[i];
-  }
+  std::copy(rayOrigin, rayOrigin + 3, interaction.LastWorldPosition);
+  std::copy(rayDirection, rayDirection + 3, interaction.LastWorldDirection);
   std::copy(worldOrientation, worldOrientation + 4, interaction.LastWorldOrientation);
 
-  auto* representation =
-    vtkImplicitPlaneRepresentation::SafeDownCast(nearestWidget->GetRepresentation());
-  representation->SetInteractionState(nearestState);
-  representation->SetRepresentationState(nearestState);
+  vtkNew<vtkMatrix4x4> baseRot;
+  vtkMatrix4x4::MatrixFromRotation(
+    worldOrientation[0], worldOrientation[1], worldOrientation[2], worldOrientation[3], baseRot);
+  vtkMatrix4x4::Transpose(baseRot, interaction.BaseControllerRotationInverse);
+
+  if (vtkMath::Normalize(interaction.BasePlaneNormal) == 0.0)
+  {
+    interaction.BasePlaneNormal[0] = 1.0;
+  }
+  const double hitPoint[3] = {
+    rayOrigin[0] + interaction.RayDistance * rayDirection[0],
+    rayOrigin[1] + interaction.RayDistance * rayDirection[1],
+    rayOrigin[2] + interaction.RayDistance * rayDirection[2],
+  };
+  vtkMath::Subtract(interaction.BasePlaneOrigin, hitPoint, interaction.BaseOriginOffset);
+
+  SetPlaneWidgetHighlight(nearestWidget, nearestMode);
   nearestWidget->InvokeEvent(vtkCommand::StartInteractionEvent, nullptr);
   return true;
 }
@@ -639,70 +1419,131 @@ bool vtkPVXRInterfaceWidgets::UpdateRemoteCropPlaneInteraction(vtkEventDataDevic
   }
 
   auto& interaction = this->Internals->RemoteCropInteractions[deviceIndex];
-  if (!interaction.Active || !interaction.Widget)
-  {
-    return false;
-  }
-
-  double rayOrigin[3];
-  double rayDirection[3];
-  edd->GetWorldPosition(rayOrigin);
-  edd->GetWorldDirection(rayDirection);
-  if (vtkMath::Normalize(rayDirection) == 0.0)
-  {
-    return false;
-  }
-
-  double projectedPosition[3] = {
-    rayOrigin[0] + interaction.RayDistance * rayDirection[0],
-    rayOrigin[1] + interaction.RayDistance * rayDirection[1],
-    rayOrigin[2] + interaction.RayDistance * rayDirection[2],
-  };
-
-  auto* representation =
-    vtkImplicitPlaneRepresentation::SafeDownCast(interaction.Widget->GetRepresentation());
-  if (!representation)
+  double unusedOrigin[3];
+  double unusedNormal[3];
+  if (!interaction.Active || !interaction.Widget ||
+    !GetXRPlaneOriginNormal(interaction.Widget, unusedOrigin, unusedNormal))
   {
     interaction = {};
     return false;
   }
 
-  const bool translating =
-    interaction.InteractionState == vtkImplicitPlaneRepresentation::MovingOrigin ||
-    interaction.InteractionState == vtkImplicitPlaneRepresentation::MovingOutline;
-  if (translating)
+  double physicalScale = 1.0;
+  double worldUp[3] = { 0.0, 1.0, 0.0 };
+  if (this->Helper && this->Helper->GetRenderer())
   {
-    double origin[3];
-    representation->GetOrigin(origin);
-    for (int i = 0; i < 3; ++i)
+    if (auto* renderWindow =
+          vtkVRRenderWindow::SafeDownCast(this->Helper->GetRenderer()->GetVTKWindow()))
     {
-      origin[i] += projectedPosition[i] - interaction.LastRayPosition[i];
-      interaction.LastRayPosition[i] = projectedPosition[i];
+      physicalScale = renderWindow->GetPhysicalScale();
+      double* vup = renderWindow->GetPhysicalViewUp();
+      if (vup)
+      {
+        std::copy(vup, vup + 3, worldUp);
+        if (vtkMath::Normalize(worldUp) == 0.0)
+        {
+          worldUp[1] = 1.0;
+        }
+      }
     }
-    representation->SetOrigin(origin);
   }
 
-  if (interaction.InteractionState == vtkImplicitPlaneRepresentation::Rotating)
+  // Advance any continuous thumbstick anchor adjustments smoothly each frame
+  const double now = vtkTimerLog::GetUniversalTime();
+  const double elapsed =
+    interaction.LastDepthEventTime > 0.0 ? std::clamp(now - interaction.LastDepthEventTime, 0.0, 0.1)
+                                         : 0.0;
+  interaction.LastDepthEventTime = now;
+  const bool rotatingOnly = interaction.Mode == PlaneDragMode::Rotate;
+  if (elapsed > 0.0)
   {
-    double worldOrientation[4];
-    edd->GetWorldOrientation(worldOrientation);
-    double inverseLastOrientation[4];
-    std::copy(interaction.LastWorldOrientation, interaction.LastWorldOrientation + 4,
-      inverseLastOrientation);
-    inverseLastOrientation[0] =
-      vtkMath::RadiansFromDegrees(-inverseLastOrientation[0]);
-    double currentOrientation[4];
-    std::copy(worldOrientation, worldOrientation + 4, currentOrientation);
-    currentOrientation[0] = vtkMath::RadiansFromDegrees(currentOrientation[0]);
+    if (!rotatingOnly && interaction.Stick[1] != 0.0)
+    {
+      const double stepScale = std::max(0.35 * physicalScale, interaction.RayDistance);
+      interaction.RayDistance = std::max(0.05 * physicalScale,
+        interaction.RayDistance + interaction.Stick[1] * stepScale * 1.5 * elapsed);
+    }
+    if (interaction.Stick[0] != 0.0)
+    {
+      interaction.AnchorYawRadians +=
+        -interaction.Stick[0] * vtkMath::RadiansFromDegrees(120.0) * elapsed;
+    }
+  }
 
-    double normal[3];
-    double rotatedNormal[3];
-    representation->GetNormal(normal);
-    vtkMath::RotateVectorByWXYZ(normal, inverseLastOrientation, rotatedNormal);
-    vtkMath::RotateVectorByWXYZ(rotatedNormal, currentOrientation, rotatedNormal);
-    representation->SetNormal(rotatedNormal);
+  double rayOrigin[3];
+  double rayDirection[3];
+  double worldOrientation[4];
+  edd->GetWorldPosition(rayOrigin);
+  edd->GetWorldDirection(rayDirection);
+  edd->GetWorldOrientation(worldOrientation);
+  if (vtkMath::Normalize(rayDirection) > 0.0)
+  {
+    std::copy(rayOrigin, rayOrigin + 3, interaction.LastWorldPosition);
+    std::copy(rayDirection, rayDirection + 3, interaction.LastWorldDirection);
+    std::copy(worldOrientation, worldOrientation + 4, interaction.LastWorldOrientation);
+  }
+  else
+  {
+    std::copy(interaction.LastWorldPosition, interaction.LastWorldPosition + 3, rayOrigin);
+    std::copy(interaction.LastWorldDirection, interaction.LastWorldDirection + 3, rayDirection);
     std::copy(
-      worldOrientation, worldOrientation + 4, interaction.LastWorldOrientation);
+      interaction.LastWorldOrientation, interaction.LastWorldOrientation + 4, worldOrientation);
+  }
+
+  vtkNew<vtkMatrix4x4> currRot;
+  vtkMatrix4x4::MatrixFromRotation(
+    worldOrientation[0], worldOrientation[1], worldOrientation[2], worldOrientation[3], currRot);
+  vtkNew<vtkMatrix4x4> deltaRot;
+  vtkMatrix4x4::Multiply4x4(currRot, interaction.BaseControllerRotationInverse, deltaRot);
+  if (interaction.AnchorYawRadians != 0.0)
+  {
+    vtkNew<vtkMatrix4x4> yawRot;
+    vtkMatrix4x4::MatrixFromRotation(vtkMath::DegreesFromRadians(interaction.AnchorYawRadians),
+      worldUp[0], worldUp[1], worldUp[2], yawRot);
+    vtkNew<vtkMatrix4x4> combined;
+    vtkMatrix4x4::Multiply4x4(yawRot, deltaRot, combined);
+    deltaRot->DeepCopy(combined);
+  }
+
+  const double baseNormal4[4] = {
+    interaction.BasePlaneNormal[0],
+    interaction.BasePlaneNormal[1],
+    interaction.BasePlaneNormal[2],
+    0.0,
+  };
+  double newNormal4[4];
+  deltaRot->MultiplyPoint(baseNormal4, newNormal4);
+  double newNormal[3] = { newNormal4[0], newNormal4[1], newNormal4[2] };
+  if (vtkMath::Normalize(newNormal) == 0.0)
+  {
+    std::copy(interaction.BasePlaneNormal, interaction.BasePlaneNormal + 3, newNormal);
+  }
+
+  if (rotatingOnly)
+  {
+    SetXRPlaneOriginNormal(interaction.Widget, interaction.BasePlaneOrigin, newNormal);
+  }
+  else
+  {
+    const double currAttach[3] = {
+      rayOrigin[0] + interaction.RayDistance * rayDirection[0],
+      rayOrigin[1] + interaction.RayDistance * rayDirection[1],
+      rayOrigin[2] + interaction.RayDistance * rayDirection[2],
+    };
+    const double baseOffset4[4] = {
+      interaction.BaseOriginOffset[0],
+      interaction.BaseOriginOffset[1],
+      interaction.BaseOriginOffset[2],
+      0.0,
+    };
+    double rotatedOffset4[4];
+    deltaRot->MultiplyPoint(baseOffset4, rotatedOffset4);
+    double newOrigin[3] = {
+      currAttach[0] + rotatedOffset4[0],
+      currAttach[1] + rotatedOffset4[1],
+      currAttach[2] + rotatedOffset4[2],
+    };
+    SetXRPlaneOriginNormal(interaction.Widget, newOrigin, newNormal);
   }
 
   interaction.Widget->InvokeEvent(vtkCommand::InteractionEvent, nullptr);
@@ -730,13 +1571,15 @@ bool vtkPVXRInterfaceWidgets::AdjustRemoteCropPlaneDistance(vtkEventDataDevice3D
   }
 
   const double now = vtkTimerLog::GetUniversalTime();
-  if (edd->GetAction() == vtkEventDataAction::Press || interaction.LastDepthEventTime == 0.0)
+  if (edd->GetAction() == vtkEventDataAction::Press)
   {
     interaction.LastDepthEventTime = now;
     return true;
   }
   if (edd->GetAction() == vtkEventDataAction::Release)
   {
+    interaction.Stick[0] = 0.0;
+    interaction.Stick[1] = 0.0;
     interaction.LastDepthEventTime = 0.0;
     return true;
   }
@@ -747,8 +1590,6 @@ bool vtkPVXRInterfaceWidgets::AdjustRemoteCropPlaneDistance(vtkEventDataDevice3D
     return true;
   }
 
-  const double elapsed = std::min(0.1, std::max(0.0, now - interaction.LastDepthEventTime));
-  interaction.LastDepthEventTime = now;
   const auto applyDeadZone = [](double value)
   {
     constexpr double axisDeadZone = 0.15;
@@ -757,56 +1598,39 @@ bool vtkPVXRInterfaceWidgets::AdjustRemoteCropPlaneDistance(vtkEventDataDevice3D
     return std::copysign(magnitude, value);
   };
   const double* stick = edd->GetTrackPadPosition();
-  const double horizontalAxis = applyDeadZone(stick[0]);
-  const double verticalAxis = applyDeadZone(stick[1]);
-  if ((horizontalAxis == 0.0 && verticalAxis == 0.0) || elapsed == 0.0)
+  interaction.Stick[0] = applyDeadZone(stick[0]);
+  interaction.Stick[1] = applyDeadZone(stick[1]);
+  if (interaction.LastDepthEventTime == 0.0)
   {
-    return true;
-  }
-
-  double physicalScale = 1.0;
-  auto* renderWindow =
-    vtkVRRenderWindow::SafeDownCast(this->Helper->GetRenderer()->GetVTKWindow());
-  if (renderWindow)
-  {
-    physicalScale = renderWindow->GetPhysicalScale();
-  }
-  const bool translating =
-    interaction.InteractionState == vtkImplicitPlaneRepresentation::MovingOrigin ||
-    interaction.InteractionState == vtkImplicitPlaneRepresentation::MovingOutline;
-  if (translating)
-  {
-    interaction.RayDistance = std::max(0.05 * physicalScale,
-      interaction.RayDistance + verticalAxis * physicalScale * 1.5 * elapsed);
-  }
-
-  auto* representation = interaction.Widget
-    ? vtkImplicitPlaneRepresentation::SafeDownCast(interaction.Widget->GetRepresentation())
-    : nullptr;
-  if (representation && renderWindow && horizontalAxis != 0.0 &&
-    interaction.InteractionState == vtkImplicitPlaneRepresentation::Rotating)
-  {
-    double normal[3];
-    representation->GetNormal(normal);
-    double* up = renderWindow->GetPhysicalViewUp();
-    double rotation[4] = {
-      vtkMath::RadiansFromDegrees(-horizontalAxis * 90.0 * elapsed), up[0], up[1], up[2]
-    };
-    double rotatedNormal[3];
-    vtkMath::RotateVectorByWXYZ(normal, rotation, rotatedNormal);
-    representation->SetNormal(rotatedNormal);
+    interaction.LastDepthEventTime = now;
   }
   this->UpdateRemoteCropPlaneInteraction(edd);
   return true;
 }
 
 //----------------------------------------------------------------------------
-std::vector<vtkImplicitPlaneWidget2*> vtkPVXRInterfaceWidgets::GetRayDraggablePlanes()
+std::vector<vtkAbstractWidget*> vtkPVXRInterfaceWidgets::GetRayDraggablePlanes()
 {
-  std::vector<vtkImplicitPlaneWidget2*> planes = this->CropPlanes;
+  std::vector<vtkAbstractWidget*> planes;
+  for (vtkImplicitPlaneWidget2* cropPlane : this->CropPlanes)
+  {
+    if (cropPlane && cropPlane->GetEnabled())
+    {
+      planes.push_back(cropPlane);
+    }
+  }
   if (this->Internals->SectionPlane && this->Internals->SectionPlane->GetEnabled())
   {
     planes.push_back(this->Internals->SectionPlane);
+  }
+  for (const auto& item : this->Internals->WidgetsFromParaView)
+  {
+    if ((vtkImplicitPlaneWidget2::SafeDownCast(item.second) ||
+          vtkDisplaySizedImplicitPlaneWidget::SafeDownCast(item.second)) &&
+      item.second->GetEnabled())
+    {
+      planes.push_back(item.second);
+    }
   }
   return planes;
 }
@@ -815,6 +1639,12 @@ std::vector<vtkImplicitPlaneWidget2*> vtkPVXRInterfaceWidgets::GetRayDraggablePl
 void vtkPVXRInterfaceWidgets::SetSectionPlaneCallback(SectionPlaneCallback callback)
 {
   this->Internals->SectionPlaneChanged = std::move(callback);
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceWidgets::SetSuppressParaViewPlaneWidget(bool suppress)
+{
+  this->Internals->SuppressParaViewPlaneWidget = suppress;
 }
 
 //----------------------------------------------------------------------------
@@ -831,7 +1661,7 @@ void vtkPVXRInterfaceWidgets::ShowSectionPlane(
   auto& widget = this->Internals->SectionPlane;
   if (!widget)
   {
-    // Same look as crop planes, in orange to tell them apart
+    // Fixed world-space wireframe plane with normal arrow (no camera-angle scaling)
     vtkNew<vtkImplicitPlaneRepresentation> rep;
     rep->SetHandleSize(15.0);
     rep->SetDrawOutline(0);
@@ -845,6 +1675,7 @@ void vtkPVXRInterfaceWidgets::ShowSectionPlane(
     rep->ConstrainToWidgetBoundsOff();
     rep->SetCropPlaneToBoundingBox(false);
     rep->SetPlaceFactor(1.0);
+    rep->SetSnapToAxes(this->CropSnapping);
 
     widget = vtkSmartPointer<vtkImplicitPlaneWidget2>::New();
     widget->SetRepresentation(rep);
@@ -856,6 +1687,7 @@ void vtkPVXRInterfaceWidgets::ShowSectionPlane(
   }
 
   auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(widget->GetRepresentation());
+  rep->SetRenderer(ren);
   if (size != this->Internals->SectionPlaneSize)
   {
     // The plane edge is the diagonal of the placement box
@@ -874,6 +1706,7 @@ void vtkPVXRInterfaceWidgets::ShowSectionPlane(
     widget->SetCurrentRenderer(ren);
     widget->SetEnabled(1);
   }
+  rep->BuildRepresentation();
 }
 
 //----------------------------------------------------------------------------
@@ -894,6 +1727,7 @@ void vtkPVXRInterfaceWidgets::HideSectionPlane()
 {
   if (this->Internals->SectionPlane)
   {
+    this->Internals->ClearInteractionForWidget(this->Internals->SectionPlane);
     this->Internals->SectionPlane->SetEnabled(0);
   }
 }
@@ -1310,6 +2144,10 @@ void vtkPVXRInterfaceWidgets::ShowCropPlanes(bool visible)
 {
   for (std::size_t i = 0; i < this->CropPlanes.size(); ++i)
   {
+    if (!visible)
+    {
+      this->Internals->ClearInteractionForWidget(this->CropPlanes[i]);
+    }
     this->CropPlanes[i]->SetEnabled(visible);
     this->Helper->GetCollaborationClient()->UpdateCropPlane(i, this->CropPlanes[i]);
   }
@@ -1333,9 +2171,12 @@ void vtkPVXRInterfaceWidgets::SetCropSnapping(int val)
   }
   for (vtkImplicitPlaneWidget2* iter : this->CropPlanes)
   {
-    vtkImplicitPlaneRepresentation* rep =
-      vtkImplicitPlaneRepresentation::SafeDownCast(iter->GetRepresentation());
-    rep->SetSnapToAxes(this->CropSnapping);
+    SetPlaneWidgetSnapToAxes(iter, this->CropSnapping);
+  }
+  SetPlaneWidgetSnapToAxes(this->Internals->SectionPlane, this->CropSnapping);
+  for (const auto& item : this->Internals->WidgetsFromParaView)
+  {
+    SetPlaneWidgetSnapToAxes(item.second, this->CropSnapping);
   }
 }
 
@@ -2228,6 +3069,7 @@ void vtkPVXRInterfaceWidgets::Quit()
   // the section plane widget is bound to the XR interactor which goes away
   if (this->Internals->SectionPlane)
   {
+    this->Internals->ClearInteractionForWidget(this->Internals->SectionPlane);
     this->Internals->SectionPlane->SetEnabled(0);
     this->Internals->SectionPlane = nullptr;
     this->Internals->SectionPlaneSize = 0.0;
@@ -2237,6 +3079,7 @@ void vtkPVXRInterfaceWidgets::Quit()
   for (auto it = this->Internals->WidgetsFromParaView.begin();
        it != this->Internals->WidgetsFromParaView.end();)
   {
+    this->Internals->ClearInteractionForWidget(it->second);
     it->second->SetEnabled(0);
     it->second->Delete();
     it = this->Internals->WidgetsFromParaView.erase(it);
@@ -2265,15 +3108,14 @@ void vtkPVXRInterfaceWidgets::UpdateWidgetsFromParaView()
       continue;
     }
 
-    auto* pvwidget = vtkImplicitPlaneWidget2::SafeDownCast(widgetRep->GetWidget());
-    if (!pvwidget)
-    {
-      continue;
-    }
-
-    vtkImplicitPlaneRepresentation* pvrep =
-      vtkImplicitPlaneRepresentation::SafeDownCast(pvwidget->GetRepresentation());
-    if (!pvrep || !pvrep->GetVisibility())
+    double pvOrigin[3] = {};
+    double pvNormal[3] = { 1.0, 0.0, 0.0 };
+    double pvBounds[6] = {};
+    bool hasBounds = false;
+    vtkMTimeType pvMTime = 0;
+    bool visible = false;
+    if (!GetParaViewPlaneInfo(widgetRep, pvOrigin, pvNormal, pvBounds, hasBounds, pvMTime, visible) ||
+      !visible || this->Internals->SuppressParaViewPlaneWidget)
     {
       continue;
     }
@@ -2288,39 +3130,69 @@ void vtkPVXRInterfaceWidgets::UpdateWidgetsFromParaView()
       continue;
     }
 
-    // we have a new widget in ParaView, create a copy in the VR window
-    // so we can interact with it in VR
-    vtkNew<vtkImplicitPlaneRepresentation> rep;
-    rep->SetHandleSize(15.0);
-    rep->SetDrawOutline(0);
-    rep->GetPlaneProperty()->SetOpacity(0.01);
-    rep->ConstrainToWidgetBoundsOff();
-    rep->SetCropPlaneToBoundingBox(false);
-    rep->SetSnapToAxes(this->GetCropSnapping());
-
+    // We have a new widget in ParaView, create a matching XR widget using its
+    // original visuals so there is a single interactive plane.
     auto* ren = this->Helper->GetRenderer();
     vtkOpenGLRenderWindow* renWin = vtkOpenGLRenderWindow::SafeDownCast(ren->GetVTKWindow());
-
-    double scale = 1.0;
-    double* fp = ren->GetActiveCamera()->GetFocalPoint();
-
-    auto vr_rw = vtkVRRenderWindow::SafeDownCast(renWin);
-    if (vr_rw)
+    double placeBounds[6] = {};
+    if (hasBounds)
     {
-      scale = vr_rw->GetPhysicalScale();
+      std::copy(pvBounds, pvBounds + 6, placeBounds);
     }
-    double bnds[6] = { fp[0] - scale * 0.5, fp[0] + scale * 0.5, fp[1] - scale * 0.5,
-      fp[1] + scale * 0.5, fp[2] - scale * 0.5, fp[2] + scale * 0.5 };
-    rep->PlaceWidget(bnds);
-    rep->SetOrigin(pvrep->GetOrigin());
-    rep->SetNormal(pvrep->GetNormal());
+    else
+    {
+      double scale = 1.0;
+      double* fp = ren->GetActiveCamera()->GetFocalPoint();
+      if (auto* vr_rw = vtkVRRenderWindow::SafeDownCast(renWin))
+      {
+        scale = vr_rw->GetPhysicalScale();
+      }
+      placeBounds[0] = fp[0] - scale * 0.5;
+      placeBounds[1] = fp[0] + scale * 0.5;
+      placeBounds[2] = fp[1] - scale * 0.5;
+      placeBounds[3] = fp[1] + scale * 0.5;
+      placeBounds[4] = fp[2] - scale * 0.5;
+      placeBounds[5] = fp[2] + scale * 0.5;
+    }
+
+    // Use fixed-world-size vtkImplicitPlaneWidget2 in XR (no camera-angle scaling)
+    // while preserving the ParaView widget's original colors.
+    vtkNew<vtkImplicitPlaneRepresentation> rep;
+    if (auto* pvImpRep =
+          vtkImplicitPlaneRepresentation::SafeDownCast(widgetRep->GetRepresentation()))
+    {
+      CopyImplicitPlaneAppearance(pvImpRep, rep, this->GetCropSnapping());
+    }
+    else
+    {
+      rep->SetHandleSize(15.0);
+      rep->SetDrawOutline(0);
+      rep->GetPlaneProperty()->SetOpacity(0.01);
+      rep->ConstrainToWidgetBoundsOff();
+      rep->SetCropPlaneToBoundingBox(false);
+      rep->SetPlaceFactor(1.0);
+      rep->SetSnapToAxes(this->GetCropSnapping());
+      if (auto* pvDsRep = vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(
+            widgetRep->GetRepresentation()))
+      {
+        rep->SetHandleColor(pvDsRep->GetEdgesProperty()->GetColor());
+        rep->SetInteractionColor(pvDsRep->GetSelectedPlaneProperty()->GetColor());
+        rep->SetEdgeColor(pvDsRep->GetEdgesProperty()->GetColor());
+      }
+    }
+
+    rep->SetRenderer(ren);
+    rep->PlaceWidget(placeBounds);
+    rep->SetOrigin(pvOrigin);
+    rep->SetNormal(pvNormal);
 
     vtkNew<vtkImplicitPlaneWidget2> ps;
     ps->Register(this);
-
     ps->SetRepresentation(rep.Get());
     ps->SetInteractor(renWin->GetInteractor());
+    ps->SetCurrentRenderer(ren);
     ps->SetEnabled(1);
+    rep->BuildRepresentation();
     this->Internals->WidgetsFromParaView[repr] = ps;
   }
 
@@ -2384,6 +3256,7 @@ void vtkPVXRInterfaceWidgets::UpdateWidgetsFromParaView()
   {
     if (found.find(it->first) == found.end())
     {
+      this->Internals->ClearInteractionForWidget(it->second);
       it->second->SetEnabled(0);
       it->second->Delete();
       it = this->Internals->WidgetsFromParaView.erase(it);
@@ -2393,23 +3266,38 @@ void vtkPVXRInterfaceWidgets::UpdateWidgetsFromParaView()
       auto* widgetRep = vtk3DWidgetRepresentation::SafeDownCast(it->first->GetClientSideObject());
       if (widgetRep)
       {
-        auto* pvRep = vtkImplicitPlaneRepresentation::SafeDownCast(widgetRep->GetRepresentation());
-        auto* rep = vtkImplicitPlaneRepresentation::SafeDownCast(it->second->GetRepresentation());
-        if (!std::equal(pvRep->GetOrigin(), pvRep->GetOrigin() + 3, rep->GetOrigin()) ||
-          !std::equal(pvRep->GetNormal(), pvRep->GetNormal() + 3, rep->GetNormal()))
+        double pvOrigin[3] = {};
+        double pvNormal[3] = {};
+        double pvBounds[6] = {};
+        bool hasBounds = false;
+        vtkMTimeType pvMTime = 0;
+        bool visible = false;
+        double repOrigin[3] = {};
+        double repNormal[3] = {};
+        if (GetParaViewPlaneInfo(widgetRep, pvOrigin, pvNormal, pvBounds, hasBounds, pvMTime, visible) &&
+          GetXRPlaneOriginNormal(it->second, repOrigin, repNormal))
         {
-          if (pvRep->GetMTime() < rep->GetMTime())
+          if (vtkMath::Distance2BetweenPoints(pvOrigin, repOrigin) > 1e-12 ||
+            vtkMath::Distance2BetweenPoints(pvNormal, repNormal) > 1e-12)
           {
-            auto* origin = rep->GetOrigin();
-            auto* normal = rep->GetNormal();
-            pvRep->SetOrigin(origin);
-            pvRep->SetNormal(normal);
-            widgetRep->GetWidget()->InvokeEvent(vtkCommand::InteractionEvent, nullptr);
-          }
-          else
-          {
-            rep->SetOrigin(pvRep->GetOrigin());
-            rep->SetNormal(pvRep->GetNormal());
+            const bool isBeingDraggedInXR = std::any_of(
+              this->Internals->RemoteCropInteractions.begin(),
+              this->Internals->RemoteCropInteractions.end(),
+              [&](const vtkInternals::RemoteCropInteraction& interaction)
+              {
+                return interaction.Active && interaction.Widget == it->second;
+              });
+            if (isBeingDraggedInXR || pvMTime < GetXRPlaneMTime(it->second))
+            {
+              SetParaViewPlaneInfo(widgetRep, repOrigin, repNormal);
+              widgetRep->GetWidget()->InvokeEvent(vtkCommand::InteractionEvent, nullptr);
+              ApplyUncheckedPlaneToFilters(this->Helper->GetSMView());
+              this->Helper->SetNeedStillRender(true);
+            }
+            else
+            {
+              SetXRPlaneOriginNormal(it->second, pvOrigin, pvNormal);
+            }
           }
         }
       }

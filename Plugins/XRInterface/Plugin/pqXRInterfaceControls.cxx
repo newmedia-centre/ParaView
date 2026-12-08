@@ -200,14 +200,7 @@ void pqXRInterfaceControls::constructor(vtkPVXRInterfaceHelper* val)
     { this->Internals->Helper->SetViewUp(viewUpNames[this->Internals->ViewUpGroup->id(button)]); });
 
   QObject::connect(this->Internals->Ui.showFloorButton, &QPushButton::toggled,
-    [&](bool checked)
-    {
-      auto ovrr = vtkVRRenderer::SafeDownCast(this->Internals->Helper->GetRenderer());
-      if (ovrr)
-      {
-        ovrr->SetShowFloor(checked);
-      }
-    });
+    [&](bool checked) { this->Internals->Helper->SetShowFloor(checked); });
 
   auto* scaleGroup = new QButtonGroup{ this };
   // use ID to store buttons' scale value

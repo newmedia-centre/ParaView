@@ -32,12 +32,16 @@
 #include "pqPipelineSource.h"
 #include "pqServerManagerModel.h"
 #include "pqXRInterfaceControls.h"
+#include "vtkActor.h"
+#include "vtkAssemblyPath.h"
 #include "vtkBoundingBox.h"
 #include "vtkCallbackCommand.h"
 #include "vtkCellPicker.h"
 #include "vtkCullerCollection.h"
+#include "vtkDisplaySizedImplicitPlaneRepresentation.h"
 #include "vtkEventData.h"
 #include "vtkGenericOpenGLRenderWindow.h"
+#include "vtkImageData.h"
 #include "vtkImplicitPlaneRepresentation.h"
 #include "vtkInformation.h"
 #include "vtkLight.h"
@@ -58,7 +62,10 @@
 #include "vtkPVXRInterfacePluginLocation.h"
 #include "vtkPVXRInterfaceWidgets.h"
 #include "vtkPlaneSource.h"
+#include "vtkPolyDataMapper.h"
+#include "vtkProp3D.h"
 #include "vtkPropCollection.h"
+#include "vtkProperty.h"
 #include "vtkQWidgetRepresentation.h"
 #include "vtkQWidgetTexture.h"
 #include "vtkQWidgetWidget.h"
@@ -74,8 +81,10 @@
 #include "vtkSMViewProxy.h"
 #include "vtkShaderProgram.h"
 #include "vtkShaderProperty.h"
+#include "vtkSphereSource.h"
 #include "vtkStringArray.h"
 #include "vtkStringFormatter.h"
+#include "vtkTexture.h"
 #include "vtkTimerLog.h"
 #include "vtkTransform.h"
 #include "vtkVRFollower.h"
@@ -85,13 +94,21 @@
 #include "vtkVRRenderWindowInteractor.h"
 #include "vtkVRRenderer.h"
 #include "vtkVector.h"
+#include "vtkWeakPointer.h"
 #include "vtkXMLDataElement.h"
 #include "vtkXRInterfacePolyfill.h"
 #include "vtksys/FStream.hxx"
 #include "vtksys/SystemTools.hxx"
 #include <QCoreApplication>
 #include <QModelIndex>
+#include <QPointF>
+#include <QPointer>
+#include <QSlider>
+#include <QStyle>
+#include <QStyleOptionSlider>
+#include <QWidget>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <sstream>
@@ -157,20 +174,67 @@ struct vtkPVXRInterfaceHelper::vtkInternals
   // store the last position
   double LeftTrackPadPosition[2] = { 0., 0. };
 
-  // Camera orbit state. Everything is anchored at the moment the orbit starts
-  // (or the last dolly step) so rotations never accumulate rounding errors.
+  // Spherical camera orbit state. Anchored at orbit start so both the data
+  // and world-anchored floor stay fixed while the user's POV orbits.
   struct OrbitState
   {
     bool Active = false;
     vtkEventDataDevice Device = vtkEventDataDevice::Unknown;
-    double PhysicalPivot[3] = { 0.0, 0.0, 0.0 };
-    double BaseDirection[3] = { 0.0, 0.0, -1.0 }; // controller ray, physical coordinates
-    double PitchAxis[3] = { 1.0, 0.0, 0.0 };      // physical coordinates
-    vtkNew<vtkMatrix4x4> BaseMatrix;               // physical to world at anchor time
+    double WorldPivot[3] = { 0.0, 0.0, 0.0 };
+    double WorldUp[3] = { 0.0, 1.0, 0.0 };
+    double BaseViewDir[3] = { 0.0, 0.0, -1.0 };    // horizontal unit vector in world
+    double BaseHorizRadial[3] = { 0.0, 0.0, 1.0 }; // horizontal unit vector pivot -> head
+    double BaseHeadPhysical[3] = { 0.0, 0.0, 0.0 };
+    double BaseDirection[3] = { 0.0, 0.0, -1.0 };  // controller ray, physical coordinates
+    double BaseElevation = 0.0;                    // radians
+    double Radius = 1.0;                           // world units
+    double BaseScale = 1.0;
     double StickY = 0.0;
     double LastUpdateTime = 0.0;
   };
   OrbitState Orbit;
+
+  struct FlyState
+  {
+    bool Active = false;
+    vtkEventDataDevice Device = vtkEventDataDevice::Unknown;
+    double Stick[2] = { 0.0, 0.0 };
+    double ElevationStick = 0.0;
+    double LastUpdateTime = 0.0;
+  };
+  FlyState Fly;
+  double HeadsetWorldDirection[3] = { 0.0, 0.0, -1.0 };
+  bool HasHeadsetDirection = false;
+
+  struct PropGrabState
+  {
+    bool Active = false;
+    bool IsRayGrab = false;
+    vtkWeakPointer<vtkProp3D> Prop;
+    double AnchorDistance = 0.0;
+    double AnchorYawRadians = 0.0;
+    double Stick[2] = { 0.0, 0.0 };
+    double LastAnchorTime = 0.0;
+    double LastWorldPosition[3] = { 0.0, 0.0, 0.0 };
+    double LastWorldDirection[3] = { 0.0, 0.0, -1.0 };
+    double LastWorldOrientation[4] = { 0.0, 0.0, 0.0, 1.0 };
+    vtkNew<vtkMatrix4x4> BasePropToAttach; // T_a0^-1 * M_0
+  };
+  std::array<PropGrabState, vtkEventDataNumberOfDevices> PropGrabs;
+
+  vtkSmartPointer<vtkActor> WorldFloorActor;
+  bool ShowFloor = true;
+
+  vtkSmartPointer<vtkActor> OrbitPivotActor;
+  vtkSmartPointer<vtkSphereSource> OrbitPivotSphere;
+
+  struct SliderDragState
+  {
+    bool Active = false;
+    vtkEventDataDevice Device = vtkEventDataDevice::Unknown;
+    QPointer<QSlider> Slider;
+  };
+  SliderDragState SliderDrag;
 
   // Snap turn must return to center before turning again
   bool SnapTurnLatched[vtkEventDataNumberOfDevices] = {};
@@ -180,13 +244,11 @@ struct vtkPVXRInterfaceHelper::vtkInternals
 
 namespace
 {
-// Physical coordinates are meters in the tracking space, +Y is up.
-constexpr double PhysicalUp[3] = { 0.0, 1.0, 0.0 };
 // Orbit rotation applied for one radian of controller ray rotation.
 constexpr double OrbitGain = 2.0;
 // Fraction of the distance to the pivot covered per second at full stick.
 constexpr double OrbitDollySpeed = 1.5;
-// Closest distance to the pivot reachable with dolly, in meters.
+// Closest distance to the pivot reachable with dolly, in meters (multiplied by scale).
 constexpr double OrbitMinimumDistance = 0.1;
 constexpr double SnapTurnAngle = 30.0;
 
@@ -195,6 +257,29 @@ double ApplyDeadZone(double value)
   constexpr double deadZone = 0.15;
   const double magnitude = std::clamp((std::abs(value) - deadZone) / (1.0 - deadZone), 0.0, 1.0);
   return std::copysign(magnitude, value);
+}
+
+double ScalePickToleranceForClippingRange(vtkRenderer* renderer, double baseTolerance)
+{
+  if (!renderer || !renderer->GetActiveCamera())
+  {
+    return baseTolerance;
+  }
+  double physicalScale = 1.0;
+  if (auto* rw = vtkVRRenderWindow::SafeDownCast(renderer->GetVTKWindow()))
+  {
+    if (rw->GetPhysicalScale() > 0.0)
+    {
+      physicalScale = rw->GetPhysicalScale();
+    }
+  }
+  const double farWorld = renderer->GetActiveCamera()->GetClippingRange()[1];
+  const double farPhysical = farWorld / physicalScale;
+  if (farPhysical > 10.0)
+  {
+    return std::max(1e-6, baseTolerance * (10.0 / farPhysical));
+  }
+  return baseTolerance;
 }
 
 void TransformToPhysical(vtkMatrix4x4* physicalToWorld, const double world[3], double w,
@@ -227,6 +312,122 @@ bool IsThumbstick(vtkEventDataDevice3D* edd)
 {
   return edd->GetInput() == vtkEventDataDeviceInput::Joystick ||
     edd->GetInput() == vtkEventDataDeviceInput::TrackPad;
+}
+
+bool ComputePanelWidgetCoords(vtkQWidgetRepresentation* panel, vtkEventDataDevice3D* edd,
+  QPointF& widgetCoords, bool& insidePanel)
+{
+  insidePanel = false;
+  if (!panel || !edd)
+  {
+    return false;
+  }
+
+  vtkPlaneSource* ps = panel->GetPlaneSource();
+  vtkQWidgetTexture* tex = panel->GetQWidgetTexture();
+  QWidget* widget = tex ? tex->GetWidget() : nullptr;
+  if (!ps || !widget || widget->width() <= 0 || widget->height() <= 0)
+  {
+    return false;
+  }
+
+  vtkVector3d origin(ps->GetOrigin());
+  vtkVector3d point1(ps->GetPoint1());
+  vtkVector3d point2(ps->GetPoint2());
+  vtkVector3d axis0 = point1 - origin;
+  vtkVector3d axis1 = point2 - origin;
+  const double len0 = vtkMath::Normalize(axis0.GetData());
+  const double len1 = vtkMath::Normalize(axis1.GetData());
+  if (len0 <= 0.0 || len1 <= 0.0)
+  {
+    return false;
+  }
+
+  vtkVector3d pnorm = axis0.Cross(axis1);
+  if (vtkMath::Normalize(pnorm.GetData()) == 0.0)
+  {
+    return false;
+  }
+
+  vtkVector3d rpos;
+  vtkVector3d rdir;
+  edd->GetWorldPosition(rpos.GetData());
+  edd->GetWorldDirection(rdir.GetData());
+  const double denom = rdir.Dot(pnorm);
+  if (std::abs(denom) <= 1e-6)
+  {
+    return false;
+  }
+
+  const double t = (origin - rpos).Dot(pnorm) / denom;
+  if (t <= 0.0)
+  {
+    return false;
+  }
+
+  const vtkVector3d hit = rpos + rdir * t;
+  const vtkVector3d rel = hit - origin;
+  const double u = rel.Dot(axis0) / len0;
+  const double v = rel.Dot(axis1) / len1;
+  insidePanel = (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0);
+  widgetCoords = QPointF(u * widget->width(), (1.0 - v) * widget->height());
+  return true;
+}
+
+void UpdateSliderFromPanelCoords(QSlider* slider, QWidget* root, const QPointF& widgetCoords)
+{
+  if (!slider || !root)
+  {
+    return;
+  }
+
+  const QPoint originInRoot = slider->mapTo(root, QPoint(0, 0));
+  const double localX = widgetCoords.x() - originInRoot.x();
+  const double localY = widgetCoords.y() - originInRoot.y();
+
+  QStyleOptionSlider opt;
+  opt.initFrom(slider);
+  opt.orientation = slider->orientation();
+  opt.minimum = slider->minimum();
+  opt.maximum = slider->maximum();
+  opt.sliderPosition = slider->sliderPosition();
+  opt.sliderValue = slider->value();
+  opt.singleStep = slider->singleStep();
+  opt.pageStep = slider->pageStep();
+  opt.upsideDown = (slider->orientation() == Qt::Horizontal)
+    ? (slider->invertedAppearance() != (opt.direction == Qt::RightToLeft))
+    : !slider->invertedAppearance();
+  opt.subControls = QStyle::SC_SliderGroove | QStyle::SC_SliderHandle;
+
+  QStyle* style = slider->style();
+  const QRect groove =
+    style->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderGroove, slider);
+  const QRect handle =
+    style->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, slider);
+  const QRect validGroove = groove.isValid() ? groove : slider->rect();
+
+  int val = slider->value();
+  if (slider->orientation() == Qt::Horizontal)
+  {
+    const int halfHandle = handle.width() / 2;
+    const int minPos = validGroove.x() + halfHandle;
+    const int maxPos = validGroove.right() - halfHandle;
+    const int span = std::max(1, maxPos - minPos);
+    const int pos = std::clamp(static_cast<int>(std::lround(localX)) - minPos, 0, span);
+    val = QStyle::sliderValueFromPosition(
+      slider->minimum(), slider->maximum(), pos, span, slider->invertedAppearance());
+  }
+  else
+  {
+    const int halfHandle = handle.height() / 2;
+    const int minPos = validGroove.y() + halfHandle;
+    const int maxPos = validGroove.bottom() - halfHandle;
+    const int span = std::max(1, maxPos - minPos);
+    const int pos = std::clamp(static_cast<int>(std::lround(localY)) - minPos, 0, span);
+    val = QStyle::sliderValueFromPosition(
+      slider->minimum(), slider->maximum(), pos, span, !slider->invertedAppearance());
+  }
+  slider->setValue(val);
 }
 }
 
@@ -531,7 +732,14 @@ void vtkPVXRInterfaceHelper::LoadPoseInternal(vtkVRRenderWindow* vr_rw, std::siz
     vtkRenderer* ren = vr_rw->GetRenderers()->GetFirstRenderer();
     vtkVRCamera* cam = vtkVRCamera::SafeDownCast(ren->GetActiveCamera());
     cam->ApplyPoseToCamera(&pose, vr_rw);
-    ren->ResetCameraClippingRange();
+    if (ren == this->Renderer)
+    {
+      this->UpdateClippingRange();
+    }
+    else
+    {
+      ren->ResetCameraClippingRange();
+    }
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto slotPtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(slot));
     this->InvokeEvent(vtkCommand::LoadStateEvent, slotPtr);
@@ -606,7 +814,7 @@ void vtkPVXRInterfaceHelper::collabGoToPose(
   {
     vtkVRCamera* cam = vtkVRCamera::SafeDownCast(this->Renderer->GetActiveCamera());
     cam->ApplyPoseToCamera(pose, vr_rw);
-    this->Renderer->ResetCameraClippingRange();
+    this->UpdateClippingRange();
     vr_rw->UpdateHMDMatrixPose();
     vr_rw->SetPhysicalTranslation(collabTrans);
     vr_rw->SetPhysicalViewDirection(collabDir);
@@ -672,6 +880,8 @@ void vtkPVXRInterfaceHelper::SetViewUp(const std::string& axis)
       renWin->SetPhysicalViewDirection(0.0, 1.0, 0.0);
     }
 
+    this->UpdateWorldFloor();
+
     // Close menu
     this->ToggleShowControls();
   }
@@ -686,7 +896,8 @@ void vtkPVXRInterfaceHelper::SetScaleFactor(float val)
   if (style)
   {
     style->SetScale(this->Renderer->GetActiveCamera(), 1.0 / val);
-    this->Renderer->ResetCameraClippingRange();
+    this->UpdateClippingRange();
+    this->UpdateWorldFloor();
     this->ToggleShowControls();
   }
 }
@@ -774,6 +985,7 @@ void vtkPVXRInterfaceHelper::ToggleShowControls()
     }
     else
     {
+      this->EndMenuSliderDrag();
       this->Internals->QWidgetWidget->SetEnabled(0);
       this->NeedStillRender = true;
     }
@@ -899,6 +1111,8 @@ void vtkPVXRInterfaceHelper::SetRightTriggerMode(int index)
   this->CollaborationClient->HideBillboard();
   this->RightTriggerMode = static_cast<vtkPVXRInterfaceHelper::RightTriggerAction>(index);
   this->EndOrbit();
+  this->EndAllPropGrabs();
+  this->EndMenuSliderDrag();
 
   auto style = this->Internals->Interactor
     ? vtkVRInteractorStyle::SafeDownCast(this->Internals->Interactor->GetInteractorStyle())
@@ -913,7 +1127,8 @@ void vtkPVXRInterfaceHelper::SetRightTriggerMode(int index)
   if (auto* vr_rw = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow))
   {
     const bool showRay = this->Internals->QWidgetWidget->GetEnabled() ||
-      this->RightTriggerMode == PICK || this->RightTriggerMode == ORBIT;
+      this->RightTriggerMode == PICK || this->RightTriggerMode == GRAB ||
+      this->RightTriggerMode == ORBIT;
     for (const auto device :
       { vtkEventDataDevice::LeftController, vtkEventDataDevice::RightController })
     {
@@ -933,12 +1148,15 @@ void vtkPVXRInterfaceHelper::SetRightTriggerMode(int index)
         break;
       }
       case vtkPVXRInterfaceHelper::GRAB:
+        // Handled by Unity XRI-style near+ray grab in InteractorEventCallback.
         this->SetShowRightControllerMarker(true);
-        style->MapInputToAction(vtkCommand::Select3DEvent, VTKIS_POSITION_PROP);
+        style->MapInputToAction(vtkCommand::Select3DEvent, VTKIS_NONE);
+        style->GrabWithRayOn();
         break;
       case vtkPVXRInterfaceHelper::PICK:
+        // Handled by Unity XRI-style ray grab in InteractorEventCallback.
         this->SetShowRightControllerMarker(false);
-        style->MapInputToAction(vtkCommand::Select3DEvent, VTKIS_POSITION_PROP);
+        style->MapInputToAction(vtkCommand::Select3DEvent, VTKIS_NONE);
         style->GrabWithRayOn();
         break;
       case vtkPVXRInterfaceHelper::INTERACTIVE_CROP:
@@ -970,6 +1188,7 @@ void vtkPVXRInterfaceHelper::SetRightTriggerMode(int index)
 //----------------------------------------------------------------------------
 void vtkPVXRInterfaceHelper::SetMovementStyle(int index)
 {
+  this->StopFlyMovement();
   // Get interactor style
   auto interactorStyle = this->Internals->Interactor
     ? vtkVRInteractorStyle::SafeDownCast(this->Internals->Interactor->GetInteractorStyle())
@@ -998,6 +1217,11 @@ bool vtkPVXRInterfaceHelper::InteractorEventCallback(
       return true;
     }
 
+    if (this->AdjustPropGrabAnchor(edd))
+    {
+      return true;
+    }
+
     // While orbiting, pushing either thumbstick forward or back moves the
     // viewer toward or away from the pivot instead of walking.
     if (orbit.Active)
@@ -1014,9 +1238,29 @@ bool vtkPVXRInterfaceHelper::InteractorEventCallback(
       return true;
     }
 
+    if (eventID == vtkCommand::ViewerMovement3DEvent)
+    {
+      auto* style = this->Internals->Interactor
+        ? vtkVRInteractorStyle::SafeDownCast(this->Internals->Interactor->GetInteractorStyle())
+        : nullptr;
+      if (style && style->GetStyle() == vtkVRInteractorStyle::FLY_STYLE)
+      {
+        this->HandleFlyMovement(edd);
+        return true;
+      }
+    }
+
     if (eventID == vtkCommand::Elevation3DEvent)
     {
       this->HandleSnapTurn(edd);
+      auto* style = this->Internals->Interactor
+        ? vtkVRInteractorStyle::SafeDownCast(this->Internals->Interactor->GetInteractorStyle())
+        : nullptr;
+      if (style && style->GetStyle() == vtkVRInteractorStyle::FLY_STYLE)
+      {
+        this->HandleFlyElevation(edd);
+        return true;
+      }
     }
   }
 
@@ -1036,25 +1280,69 @@ bool vtkPVXRInterfaceHelper::InteractorEventCallback(
 
   if (edd && eventID == vtkCommand::Move3DEvent)
   {
+    if (edd->GetDevice() == vtkEventDataDevice::HeadMountedDisplay)
+    {
+      double headDir[3];
+      edd->GetWorldDirection(headDir);
+      if (vtkMath::Normalize(headDir) > 0.0)
+      {
+        std::copy(headDir, headDir + 3, this->Internals->HeadsetWorldDirection);
+        this->Internals->HasHeadsetDirection = true;
+      }
+      if (this->Internals->Fly.Active)
+      {
+        this->UpdateFlyMovement();
+      }
+    }
+
+    if (this->UpdateMenuSliderDrag(edd))
+    {
+      return true;
+    }
+
     if (this->Widgets->UpdateRemoteCropPlaneInteraction(edd))
     {
       return true;
     }
 
+    // Do not consume Move3DEvent during prop grab or orbit so controller rays
+    // stay updated in vtkVRInteractorStyle.
+    this->UpdatePropGrab(edd);
+
     if (orbit.Active && edd->GetDevice() == orbit.Device)
     {
-      // Do not consume the event so the interactor style keeps the rays updated
       this->UpdateOrbit(edd);
+      return true;
     }
   }
 
   // handle triggers
   if (edd && eventID == vtkCommand::Select3DEvent)
   {
+    if (this->Internals->SliderDrag.Active)
+    {
+      if (edd->GetAction() == vtkEventDataAction::Release)
+      {
+        this->HandleMenuSliderSelect(edd);
+      }
+      return true;
+    }
+
     // Always finish a ray drag of a plane widget, whatever else is going on
     if (edd->GetAction() == vtkEventDataAction::Release &&
       this->Widgets->HandleRemoteCropPlaneSelect(edd))
     {
+      return true;
+    }
+
+    const int devIdx = static_cast<int>(edd->GetDevice());
+    if (devIdx >= 0 && devIdx < vtkEventDataNumberOfDevices &&
+      this->Internals->PropGrabs[devIdx].Active)
+    {
+      if (edd->GetAction() == vtkEventDataAction::Release)
+      {
+        this->EndPropGrab(edd->GetDevice());
+      }
       return true;
     }
 
@@ -1072,6 +1360,11 @@ bool vtkPVXRInterfaceHelper::InteractorEventCallback(
     // behavior of ignoring the scene while the menu is open.
     if (this->Internals->QWidgetWidget->GetEnabled())
     {
+      if (this->HandleMenuSliderSelect(edd))
+      {
+        return true;
+      }
+
       auto* panel = this->Internals->QWidgetWidget->GetQWidgetRepresentation();
       const bool panelAimedAt = edd->GetDevice() == vtkEventDataDevice::RightController &&
         panel && panel->GetInteractionState() != vtkQWidgetRepresentation::Outside;
@@ -1111,23 +1404,38 @@ bool vtkPVXRInterfaceHelper::InteractorEventCallback(
       return true;
     }
 
-    // Crop planes can be dragged from a distance with the ray
+    // Crop and slice planes can be dragged from a distance with the ray
     bool touchingWidget = false;
     if ((this->RightTriggerMode == vtkPVXRInterfaceHelper::PICK ||
-          this->RightTriggerMode == vtkPVXRInterfaceHelper::ORBIT) &&
+          this->RightTriggerMode == vtkPVXRInterfaceHelper::ORBIT ||
+          this->RightTriggerMode == vtkPVXRInterfaceHelper::GRAB) &&
       this->Widgets->HandleRemoteCropPlaneSelect(edd, &touchingWidget))
     {
+      this->StopFlyMovement();
       return true;
     }
 
-    // Start orbiting, unless the controller physically touches a plane
-    // widget which then handles the trigger itself. Releases without an
-    // active orbit are passed on so such widgets see the end of the drag.
-    if (this->RightTriggerMode == vtkPVXRInterfaceHelper::ORBIT && !touchingWidget &&
-      edd->GetAction() == vtkEventDataAction::Press)
+    if (!touchingWidget && edd->GetAction() == vtkEventDataAction::Press)
     {
-      this->StartOrbit(edd);
-      return true;
+      if (this->RightTriggerMode == vtkPVXRInterfaceHelper::ORBIT)
+      {
+        this->StartOrbit(edd);
+        return true;
+      }
+      if (this->RightTriggerMode == vtkPVXRInterfaceHelper::GRAB)
+      {
+        if (this->StartPropGrab(edd, /*allowNearGrab=*/true))
+        {
+          return true;
+        }
+      }
+      if (this->RightTriggerMode == vtkPVXRInterfaceHelper::PICK)
+      {
+        if (this->StartPropGrab(edd, /*allowNearGrab=*/false))
+        {
+          return true;
+        }
+      }
     }
 
     // otherwise let it pass onto someone else to handle
@@ -1154,7 +1462,6 @@ bool vtkPVXRInterfaceHelper::PickAlongRay(
   // Only pick the ParaView data, not the widgets, floor or menu
   vtkNew<vtkCellPicker> picker;
   picker->PickFromListOn();
-  picker->SetTolerance(0.001);
   bool hasCandidates = false;
   vtkCollectionSimpleIterator pit;
   vtkProp* prop;
@@ -1175,9 +1482,15 @@ bool vtkPVXRInterfaceHelper::PickAlongRay(
   double orientation[4];
   edd->GetWorldPosition(origin);
   edd->GetWorldOrientation(orientation);
+
+  picker->SetTolerance(ScalePickToleranceForClippingRange(this->Renderer, 0.002));
   if (!picker->Pick3DRay(origin, orientation, this->Renderer))
   {
-    return false;
+    picker->SetTolerance(ScalePickToleranceForClippingRange(this->Renderer, 0.015));
+    if (!picker->Pick3DRay(origin, orientation, this->Renderer))
+    {
+      return false;
+    }
   }
 
   picker->GetPickPosition(position);
@@ -1269,7 +1582,7 @@ void vtkPVXRInterfaceHelper::SetPhysicalToWorldMatrix(vtkMatrix4x4* matrix)
 
   if (this->Renderer)
   {
-    this->Renderer->ResetCameraClippingRange();
+    this->UpdateClippingRange();
   }
 }
 
@@ -1282,45 +1595,145 @@ bool vtkPVXRInterfaceHelper::StartOrbit(vtkEventDataDevice3D* edd)
     return false;
   }
 
-  // Orbit around the surface point aimed at, or around the data center when
-  // the ray misses everything.
-  double pivot[3];
-  double normal[3];
-  if (!this->PickAlongRay(edd, pivot, normal) && !this->GetVisibleDataCenter(pivot))
+  double rayOrigin[3];
+  double rayDirection[3];
+  double rayOrientation[4];
+  edd->GetWorldPosition(rayOrigin);
+  edd->GetWorldDirection(rayDirection);
+  edd->GetWorldOrientation(rayOrientation);
+  if (vtkMath::Normalize(rayDirection) == 0.0)
   {
     return false;
   }
 
+  const double scale =
+    renderWindow->GetPhysicalScale() > 0.0 ? renderWindow->GetPhysicalScale() : 1.0;
+
+  // Orbit around the exact point at the end of the controller ray where interaction started.
+  double pivot[3];
+  double normal[3];
+  bool hit = this->PickAlongRay(edd, pivot, normal);
+  if (!hit && this->Internals->ShowFloor && this->Internals->WorldFloorActor && this->Renderer &&
+    this->Renderer->HasViewProp(this->Internals->WorldFloorActor))
+  {
+    vtkNew<vtkCellPicker> floorPicker;
+    floorPicker->PickFromListOn();
+    floorPicker->SetTolerance(ScalePickToleranceForClippingRange(this->Renderer, 0.005));
+    floorPicker->AddPickList(this->Internals->WorldFloorActor);
+    if (floorPicker->Pick3DRay(rayOrigin, rayOrientation, this->Renderer))
+    {
+      floorPicker->GetPickPosition(pivot);
+      hit = true;
+    }
+  }
+  if (!hit)
+  {
+    double rayEndDist = 2.0 * scale;
+    double dataCenter[3];
+    if (this->GetVisibleDataCenter(dataCenter))
+    {
+      double toCenter[3];
+      vtkMath::Subtract(dataCenter, rayOrigin, toCenter);
+      const double proj = vtkMath::Dot(toCenter, rayDirection);
+      if (proj > 0.2 * scale)
+      {
+        rayEndDist = std::clamp(proj, 0.2 * scale, 20.0 * scale);
+      }
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+      pivot[i] = rayOrigin[i] + rayEndDist * rayDirection[i];
+    }
+  }
+
+  this->StopFlyMovement();
+
   auto& orbit = this->Internals->Orbit;
-  renderWindow->GetPhysicalToWorldMatrix(orbit.BaseMatrix);
+  vtkNew<vtkMatrix4x4> baseMatrix;
+  renderWindow->GetPhysicalToWorldMatrix(baseMatrix);
+  orbit.BaseScale = renderWindow->GetPhysicalScale();
+  if (orbit.BaseScale <= 0.0)
+  {
+    orbit.BaseScale = 1.0;
+  }
+  std::copy(pivot, pivot + 3, orbit.WorldPivot);
+
+  double* vup = renderWindow->GetPhysicalViewUp();
+  std::copy(vup, vup + 3, orbit.WorldUp);
+  if (vtkMath::Normalize(orbit.WorldUp) == 0.0)
+  {
+    orbit.WorldUp[0] = 0.0;
+    orbit.WorldUp[1] = 1.0;
+    orbit.WorldUp[2] = 0.0;
+  }
+
+  double* dop = renderWindow->GetPhysicalViewDirection();
+  const double dopUp = vtkMath::Dot(dop, orbit.WorldUp);
+  for (int i = 0; i < 3; ++i)
+  {
+    orbit.BaseViewDir[i] = dop[i] - dopUp * orbit.WorldUp[i];
+  }
+  if (vtkMath::Normalize(orbit.BaseViewDir) < 1e-6)
+  {
+    double fallbackAxis[3] = { 0.0, 0.0, -1.0 };
+    if (std::abs(vtkMath::Dot(fallbackAxis, orbit.WorldUp)) > 0.9)
+    {
+      fallbackAxis[0] = 1.0;
+      fallbackAxis[2] = 0.0;
+    }
+    vtkMath::Cross(fallbackAxis, orbit.WorldUp, orbit.BaseViewDir);
+    vtkMath::Normalize(orbit.BaseViewDir);
+  }
 
   double worldDirection[3];
   edd->GetWorldDirection(worldDirection);
-  TransformToPhysical(orbit.BaseMatrix, worldDirection, 0.0, orbit.BaseDirection);
+  TransformToPhysical(baseMatrix, worldDirection, 0.0, orbit.BaseDirection);
   if (vtkMath::Normalize(orbit.BaseDirection) == 0.0)
   {
     return false;
   }
-  TransformToPhysical(orbit.BaseMatrix, pivot, 1.0, orbit.PhysicalPivot);
 
-  // Pitch around the horizontal axis perpendicular to the line of sight
-  double head[3] = { 0.0, 0.0, 0.0 };
-  GetHeadPhysicalPosition(renderWindow, head);
-  double toPivot[3];
-  vtkMath::Subtract(orbit.PhysicalPivot, head, toPivot);
-  toPivot[1] = 0.0;
-  if (vtkMath::Normalize(toPivot) < 1e-6)
+  if (!GetHeadPhysicalPosition(renderWindow, orbit.BaseHeadPhysical))
   {
-    std::copy(orbit.BaseDirection, orbit.BaseDirection + 3, toPivot);
-    toPivot[1] = 0.0;
-    if (vtkMath::Normalize(toPivot) < 1e-6)
+    orbit.BaseHeadPhysical[0] = 0.0;
+    orbit.BaseHeadPhysical[1] = 0.0;
+    orbit.BaseHeadPhysical[2] = 0.0;
+  }
+  const double headIn[4] = {
+    orbit.BaseHeadPhysical[0],
+    orbit.BaseHeadPhysical[1],
+    orbit.BaseHeadPhysical[2],
+    1.0,
+  };
+  double baseHeadWorld[4];
+  baseMatrix->MultiplyPoint(headIn, baseHeadWorld);
+
+  double baseOffset[3];
+  vtkMath::Subtract(baseHeadWorld, orbit.WorldPivot, baseOffset);
+  orbit.Radius = vtkMath::Norm(baseOffset);
+  if (orbit.Radius < 1e-6 * orbit.BaseScale)
+  {
+    orbit.Radius = orbit.BaseScale;
+    for (int i = 0; i < 3; ++i)
     {
-      toPivot[0] = 0.0;
-      toPivot[2] = -1.0;
+      baseOffset[i] = -orbit.Radius * orbit.BaseViewDir[i];
     }
   }
-  vtkMath::Cross(toPivot, PhysicalUp, orbit.PitchAxis);
-  vtkMath::Normalize(orbit.PitchAxis);
+  orbit.BaseElevation =
+    std::asin(std::clamp(vtkMath::Dot(baseOffset, orbit.WorldUp) / orbit.Radius, -1.0, 1.0));
+
+  const double offsetUp = vtkMath::Dot(baseOffset, orbit.WorldUp);
+  for (int i = 0; i < 3; ++i)
+  {
+    orbit.BaseHorizRadial[i] = baseOffset[i] - offsetUp * orbit.WorldUp[i];
+  }
+  if (vtkMath::Normalize(orbit.BaseHorizRadial) < 1e-6)
+  {
+    for (int i = 0; i < 3; ++i)
+    {
+      orbit.BaseHorizRadial[i] = -orbit.BaseViewDir[i];
+    }
+  }
 
   // Thumbsticks dolly while orbiting: stop any walking in progress, its end
   // event would be swallowed and the viewer would keep drifting.
@@ -1342,6 +1755,15 @@ bool vtkPVXRInterfaceHelper::StartOrbit(vtkEventDataDevice3D* edd)
   orbit.Device = edd->GetDevice();
   orbit.StickY = 0.0;
   orbit.LastUpdateTime = vtkTimerLog::GetUniversalTime();
+
+  this->ShowOrbitPivot(orbit.WorldPivot,
+    std::clamp(0.012 * orbit.Radius, 0.008 * orbit.BaseScale, 0.04 * orbit.BaseScale));
+  if (vtkVRModel* mod = renderWindow->GetModelForDevice(orbit.Device))
+  {
+    mod->SetShowRay(true);
+    mod->SetRayLength(std::sqrt(vtkMath::Distance2BetweenPoints(rayOrigin, orbit.WorldPivot)));
+    mod->SetRayColor(0.2, 0.85, 1.0);
+  }
   return true;
 }
 
@@ -1372,8 +1794,9 @@ void vtkPVXRInterfaceHelper::UpdateOrbit(vtkEventDataDevice3D* edd)
     return;
   }
 
-  // Sweeping the ray left/right turns the data around the vertical axis and
-  // up/down tilts it, as if the ray dragged the surface it points at.
+  // Sweeping the ray left/right moves the user's POV horizontally around the
+  // pivot and up/down changes elevation while keeping the data, horizon, and
+  // world-anchored floor fixed.
   double base[3] = { orbit.BaseDirection[0], 0.0, orbit.BaseDirection[2] };
   double now2D[3] = { direction[0], 0.0, direction[2] };
   double yaw = 0.0;
@@ -1384,59 +1807,939 @@ void vtkPVXRInterfaceHelper::UpdateOrbit(vtkEventDataDevice3D* edd)
   const double pitch = std::asin(std::clamp(direction[1], -1.0, 1.0)) -
     std::asin(std::clamp(orbit.BaseDirection[1], -1.0, 1.0));
 
-  // Moving the viewer by the inverse rotation around the pivot, in physical
-  // coordinates: M = Base * T(pivot) * R_yaw * R_pitch * T(-pivot)
-  vtkNew<vtkTransform> viewerMotion;
-  viewerMotion->Translate(orbit.PhysicalPivot);
-  viewerMotion->RotateWXYZ(vtkMath::DegreesFromRadians(OrbitGain * yaw), PhysicalUp[0],
-    PhysicalUp[1], PhysicalUp[2]);
-  viewerMotion->RotateWXYZ(vtkMath::DegreesFromRadians(OrbitGain * pitch), orbit.PitchAxis);
-  viewerMotion->Translate(
-    -orbit.PhysicalPivot[0], -orbit.PhysicalPivot[1], -orbit.PhysicalPivot[2]);
+  if (orbit.StickY != 0.0 && elapsed > 0.0)
+  {
+    orbit.Radius = std::max(OrbitMinimumDistance * orbit.BaseScale,
+      orbit.Radius * std::exp(-orbit.StickY * OrbitDollySpeed * elapsed));
+  }
+
+  vtkNew<vtkMatrix4x4> yawRot;
+  vtkMatrix4x4::MatrixFromRotation(vtkMath::DegreesFromRadians(OrbitGain * yaw), orbit.WorldUp[0],
+    orbit.WorldUp[1], orbit.WorldUp[2], yawRot);
+
+  const double baseHoriz4[4] = {
+    orbit.BaseHorizRadial[0],
+    orbit.BaseHorizRadial[1],
+    orbit.BaseHorizRadial[2],
+    0.0,
+  };
+  double newHoriz4[4];
+  yawRot->MultiplyPoint(baseHoriz4, newHoriz4);
+  double newHoriz[3] = { newHoriz4[0], newHoriz4[1], newHoriz4[2] };
+  vtkMath::Normalize(newHoriz);
+
+  const double baseView4[4] = {
+    orbit.BaseViewDir[0],
+    orbit.BaseViewDir[1],
+    orbit.BaseViewDir[2],
+    0.0,
+  };
+  double newView4[4];
+  yawRot->MultiplyPoint(baseView4, newView4);
+  double newViewDir[3] = { newView4[0], newView4[1], newView4[2] };
+  const double viewUpProj = vtkMath::Dot(newViewDir, orbit.WorldUp);
+  for (int i = 0; i < 3; ++i)
+  {
+    newViewDir[i] -= viewUpProj * orbit.WorldUp[i];
+  }
+  vtkMath::Normalize(newViewDir);
+
+  const double maxElev = vtkMath::RadiansFromDegrees(80.0);
+  const double newElev =
+    std::clamp(orbit.BaseElevation - OrbitGain * pitch, -maxElev, maxElev);
+  const double cosElev = std::cos(newElev);
+  const double sinElev = std::sin(newElev);
+  double newHeadWorld[3];
+  for (int i = 0; i < 3; ++i)
+  {
+    newHeadWorld[i] =
+      orbit.WorldPivot[i] + orbit.Radius * (cosElev * newHoriz[i] + sinElev * orbit.WorldUp[i]);
+  }
+
+  double xAxis[3];
+  vtkMath::Cross(newViewDir, orbit.WorldUp, xAxis);
+  vtkMath::Normalize(xAxis);
+  const double zAxis[3] = { -newViewDir[0], -newViewDir[1], -newViewDir[2] };
 
   vtkNew<vtkMatrix4x4> result;
-  vtkMatrix4x4::Multiply4x4(orbit.BaseMatrix, viewerMotion->GetMatrix(), result);
-
-  // Thumbstick dolly toward/away from the pivot, proportional to the distance
-  // so it works at any scale.
-  double head[3];
-  if (orbit.StickY != 0.0 && elapsed > 0.0 && GetHeadPhysicalPosition(renderWindow, head))
+  result->Identity();
+  for (int row = 0; row < 3; ++row)
   {
-    double toPivot[3];
-    vtkMath::Subtract(orbit.PhysicalPivot, head, toPivot);
-    const double distance = vtkMath::Normalize(toPivot);
-    if (distance > 1e-6)
-    {
-      double step = orbit.StickY * distance * OrbitDollySpeed * elapsed;
-      if (step > 0.0)
-      {
-        step = std::min(step, std::max(0.0, distance - OrbitMinimumDistance));
-      }
-
-      vtkNew<vtkTransform> dolly;
-      dolly->Translate(step * toPivot[0], step * toPivot[1], step * toPivot[2]);
-      vtkMatrix4x4::Multiply4x4(result, dolly->GetMatrix(), result);
-
-      // Re-anchor so the following rotations start from the new position
-      for (int i = 0; i < 3; ++i)
-      {
-        orbit.PhysicalPivot[i] -= step * toPivot[i];
-      }
-      orbit.BaseMatrix->DeepCopy(result);
-      std::copy(direction, direction + 3, orbit.BaseDirection);
-    }
+    result->SetElement(row, 0, orbit.BaseScale * xAxis[row]);
+    result->SetElement(row, 1, orbit.BaseScale * orbit.WorldUp[row]);
+    result->SetElement(row, 2, orbit.BaseScale * zAxis[row]);
+    const double rotHead = orbit.BaseScale *
+      (orbit.BaseHeadPhysical[0] * xAxis[row] + orbit.BaseHeadPhysical[1] * orbit.WorldUp[row] +
+        orbit.BaseHeadPhysical[2] * zAxis[row]);
+    result->SetElement(row, 3, newHeadWorld[row] - rotHead);
   }
 
   this->SetPhysicalToWorldMatrix(result);
+
+  if (vtkVRModel* mod = renderWindow->GetModelForDevice(orbit.Device))
+  {
+    vtkNew<vtkMatrix4x4> devToWorld;
+    if (renderWindow->GetDeviceToWorldMatrixForDevice(orbit.Device, devToWorld))
+    {
+      const double currPos[3] = {
+        devToWorld->GetElement(0, 3),
+        devToWorld->GetElement(1, 3),
+        devToWorld->GetElement(2, 3),
+      };
+      mod->SetShowRay(true);
+      mod->SetRayLength(std::sqrt(vtkMath::Distance2BetweenPoints(currPos, orbit.WorldPivot)));
+      mod->SetRayColor(0.2, 0.85, 1.0);
+    }
+  }
 }
 
 //----------------------------------------------------------------------------
 void vtkPVXRInterfaceHelper::EndOrbit()
 {
   auto& orbit = this->Internals->Orbit;
+  const vtkEventDataDevice prevDevice = orbit.Device;
   orbit.Active = false;
   orbit.Device = vtkEventDataDevice::Unknown;
   orbit.StickY = 0.0;
+
+  this->HideOrbitPivot();
+
+  if (prevDevice != vtkEventDataDevice::Unknown && this->Renderer &&
+    this->Renderer->GetActiveCamera())
+  {
+    if (auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow))
+    {
+      if (vtkVRModel* mod = renderWindow->GetModelForDevice(prevDevice))
+      {
+        mod->SetRayLength(this->Renderer->GetActiveCamera()->GetClippingRange()[1]);
+        mod->SetRayColor(1.0, 0.0, 0.0);
+      }
+    }
+  }
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::ShowOrbitPivot(const double pivot[3], double radius)
+{
+  if (!this->Renderer)
+  {
+    return;
+  }
+
+  if (!this->Internals->OrbitPivotActor)
+  {
+    this->Internals->OrbitPivotSphere = vtkSmartPointer<vtkSphereSource>::New();
+    this->Internals->OrbitPivotSphere->SetThetaResolution(16);
+    this->Internals->OrbitPivotSphere->SetPhiResolution(16);
+
+    vtkNew<vtkPolyDataMapper> mapper;
+    mapper->SetInputConnection(this->Internals->OrbitPivotSphere->GetOutputPort());
+
+    this->Internals->OrbitPivotActor = vtkSmartPointer<vtkActor>::New();
+    this->Internals->OrbitPivotActor->SetMapper(mapper);
+    this->Internals->OrbitPivotActor->PickableOff();
+    this->Internals->OrbitPivotActor->DragableOff();
+    this->Internals->OrbitPivotActor->SetUseBounds(false);
+    this->Internals->OrbitPivotActor->GetProperty()->SetColor(0.2, 0.85, 1.0);
+    this->Internals->OrbitPivotActor->GetProperty()->SetAmbient(1.0);
+    this->Internals->OrbitPivotActor->GetProperty()->SetDiffuse(0.0);
+    this->Internals->OrbitPivotActor->GetProperty()->SetOpacity(0.85);
+  }
+
+  this->Internals->OrbitPivotSphere->SetCenter(const_cast<double*>(pivot));
+  this->Internals->OrbitPivotSphere->SetRadius(std::max(1e-5, radius));
+  if (!this->Renderer->HasViewProp(this->Internals->OrbitPivotActor))
+  {
+    this->Renderer->AddActor(this->Internals->OrbitPivotActor);
+  }
+  this->Internals->OrbitPivotActor->VisibilityOn();
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::HideOrbitPivot()
+{
+  if (this->Internals->OrbitPivotActor)
+  {
+    this->Internals->OrbitPivotActor->VisibilityOff();
+    if (this->Renderer && this->Renderer->HasViewProp(this->Internals->OrbitPivotActor))
+    {
+      this->Renderer->RemoveActor(this->Internals->OrbitPivotActor);
+    }
+  }
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::DestroyOrbitPivot()
+{
+  if (this->Internals->OrbitPivotActor)
+  {
+    if (this->Renderer && this->Renderer->HasViewProp(this->Internals->OrbitPivotActor))
+    {
+      this->Renderer->RemoveActor(this->Internals->OrbitPivotActor);
+    }
+    if (this->Internals->RenderWindow)
+    {
+      this->Internals->OrbitPivotActor->ReleaseGraphicsResources(this->Internals->RenderWindow);
+    }
+    this->Internals->OrbitPivotActor = nullptr;
+    this->Internals->OrbitPivotSphere = nullptr;
+  }
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::HandleMenuSliderSelect(vtkEventDataDevice3D* edd)
+{
+  if (!edd)
+  {
+    return false;
+  }
+
+  auto& drag = this->Internals->SliderDrag;
+  if (edd->GetAction() == vtkEventDataAction::Release)
+  {
+    if (!drag.Active || edd->GetDevice() != drag.Device)
+    {
+      return false;
+    }
+    this->UpdateMenuSliderDrag(edd);
+    this->EndMenuSliderDrag();
+    return true;
+  }
+
+  if (edd->GetAction() != vtkEventDataAction::Press ||
+    !this->Internals->QWidgetWidget->GetEnabled() ||
+    edd->GetDevice() != vtkEventDataDevice::RightController || !this->XRInterfaceControls)
+  {
+    return false;
+  }
+
+  QPointF widgetCoords;
+  bool insidePanel = false;
+  auto* panel = this->Internals->QWidgetWidget->GetQWidgetRepresentation();
+  if (!ComputePanelWidgetCoords(panel, edd, widgetCoords, insidePanel) || !insidePanel)
+  {
+    return false;
+  }
+
+  const QPoint hitPt = widgetCoords.toPoint();
+  QSlider* slider = nullptr;
+  for (int dy : { 0, -6, 6 })
+  {
+    QWidget* child = this->XRInterfaceControls->childAt(hitPt + QPoint(0, dy));
+    slider = qobject_cast<QSlider*>(child);
+    if (slider)
+    {
+      break;
+    }
+  }
+  if (!slider || !slider->isVisible() || !slider->isEnabled())
+  {
+    return false;
+  }
+
+  drag.Active = true;
+  drag.Device = edd->GetDevice();
+  drag.Slider = slider;
+  slider->setSliderDown(true);
+  UpdateSliderFromPanelCoords(slider, this->XRInterfaceControls, widgetCoords);
+  return true;
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::UpdateMenuSliderDrag(vtkEventDataDevice3D* edd)
+{
+  auto& drag = this->Internals->SliderDrag;
+  if (!drag.Active || !edd || edd->GetDevice() != drag.Device)
+  {
+    return false;
+  }
+
+  if (!this->Internals->QWidgetWidget->GetEnabled() || !this->XRInterfaceControls ||
+    !drag.Slider || !drag.Slider->isVisible() || !drag.Slider->isEnabled())
+  {
+    this->EndMenuSliderDrag();
+    return false;
+  }
+
+  QPointF widgetCoords;
+  bool insidePanel = false;
+  auto* panel = this->Internals->QWidgetWidget->GetQWidgetRepresentation();
+  if (ComputePanelWidgetCoords(panel, edd, widgetCoords, insidePanel))
+  {
+    UpdateSliderFromPanelCoords(drag.Slider, this->XRInterfaceControls, widgetCoords);
+  }
+
+  if (auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow))
+  {
+    if (vtkVRModel* mod = renderWindow->GetModelForDevice(drag.Device))
+    {
+      mod->SetShowRay(true);
+      if (this->Renderer && this->Renderer->GetActiveCamera())
+      {
+        mod->SetRayLength(this->Renderer->GetActiveCamera()->GetClippingRange()[1]);
+      }
+      mod->SetRayColor(0.0, 0.0, 1.0);
+    }
+  }
+  return true;
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::EndMenuSliderDrag()
+{
+  auto& drag = this->Internals->SliderDrag;
+  if (drag.Slider)
+  {
+    drag.Slider->setSliderDown(false);
+  }
+  drag = {};
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::HandleFlyMovement(vtkEventDataDevice3D* edd)
+{
+  if (!edd)
+  {
+    return false;
+  }
+
+  auto& fly = this->Internals->Fly;
+  if (edd->GetAction() == vtkEventDataAction::Release)
+  {
+    fly.Stick[0] = 0.0;
+    fly.Stick[1] = 0.0;
+    fly.Active = (fly.ElevationStick != 0.0);
+    return true;
+  }
+  if (edd->GetAction() == vtkEventDataAction::Press)
+  {
+    if (!fly.Active)
+    {
+      fly.LastUpdateTime = vtkTimerLog::GetUniversalTime();
+    }
+    return true;
+  }
+  if (!IsThumbstick(edd))
+  {
+    return false;
+  }
+
+  const double* stick = edd->GetTrackPadPosition();
+  fly.Stick[0] = ApplyDeadZone(stick[0]);
+  fly.Stick[1] = ApplyDeadZone(stick[1]);
+
+  const double now = vtkTimerLog::GetUniversalTime();
+  const bool wasActive = fly.Active;
+  fly.Active = (fly.Stick[0] != 0.0 || fly.Stick[1] != 0.0 || fly.ElevationStick != 0.0);
+  if (!wasActive && fly.Active)
+  {
+    fly.LastUpdateTime = now;
+  }
+  fly.Device = edd->GetDevice();
+  if (fly.Active)
+  {
+    this->UpdateFlyMovement();
+  }
+  return true;
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::HandleFlyElevation(vtkEventDataDevice3D* edd)
+{
+  if (!edd)
+  {
+    return false;
+  }
+
+  auto& fly = this->Internals->Fly;
+  if (edd->GetAction() == vtkEventDataAction::Release)
+  {
+    fly.ElevationStick = 0.0;
+    fly.Active = (fly.Stick[0] != 0.0 || fly.Stick[1] != 0.0);
+    return true;
+  }
+  if (edd->GetAction() == vtkEventDataAction::Press)
+  {
+    if (!fly.Active)
+    {
+      fly.LastUpdateTime = vtkTimerLog::GetUniversalTime();
+    }
+    return true;
+  }
+  if (!IsThumbstick(edd))
+  {
+    return false;
+  }
+
+  const double* stick = edd->GetTrackPadPosition();
+  double elev = ApplyDeadZone(stick[1]);
+  if (std::abs(stick[0]) >= 0.7 && std::abs(stick[0]) >= std::abs(stick[1]))
+  {
+    // Suppress vertical drift during horizontal snap turns
+    elev = 0.0;
+  }
+  fly.ElevationStick = elev;
+
+  const double now = vtkTimerLog::GetUniversalTime();
+  const bool wasActive = fly.Active;
+  fly.Active = (fly.Stick[0] != 0.0 || fly.Stick[1] != 0.0 || fly.ElevationStick != 0.0);
+  if (!wasActive && fly.Active)
+  {
+    fly.LastUpdateTime = now;
+  }
+  if (fly.Active)
+  {
+    this->UpdateFlyMovement();
+  }
+  return true;
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::UpdateFlyMovement()
+{
+  auto& fly = this->Internals->Fly;
+  if (!fly.Active)
+  {
+    return;
+  }
+
+  auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow);
+  auto* style = this->Internals->Interactor
+    ? vtkVRInteractorStyle::SafeDownCast(this->Internals->Interactor->GetInteractorStyle())
+    : nullptr;
+  if (!renderWindow || !style || !this->Renderer)
+  {
+    return;
+  }
+
+  const double now = vtkTimerLog::GetUniversalTime();
+  const double elapsed = std::clamp(now - fly.LastUpdateTime, 0.0, 0.1);
+  fly.LastUpdateTime = now;
+  if (elapsed <= 0.0)
+  {
+    return;
+  }
+
+  double forward[3] = { 0.0, 0.0, -1.0 };
+  if (this->Internals->HasHeadsetDirection)
+  {
+    std::copy(this->Internals->HeadsetWorldDirection,
+      this->Internals->HeadsetWorldDirection + 3, forward);
+  }
+  else
+  {
+    this->Renderer->GetActiveCamera()->GetDirectionOfProjection(forward);
+  }
+  if (vtkMath::Normalize(forward) == 0.0)
+  {
+    return;
+  }
+
+  double up[3];
+  double* physUp = renderWindow->GetPhysicalViewUp();
+  std::copy(physUp, physUp + 3, up);
+  if (vtkMath::Normalize(up) == 0.0)
+  {
+    up[0] = 0.0;
+    up[1] = 1.0;
+    up[2] = 0.0;
+  }
+
+  double right[3];
+  vtkMath::Cross(forward, up, right);
+  if (vtkMath::Normalize(right) < 1e-4)
+  {
+    double* dop = renderWindow->GetPhysicalViewDirection();
+    vtkMath::Cross(dop, up, right);
+    vtkMath::Normalize(right);
+  }
+
+  const double speed = style->GetDollyPhysicalSpeed() * renderWindow->GetPhysicalScale() * elapsed;
+  double* trans = renderWindow->GetPhysicalTranslation();
+  double newTrans[3];
+  for (int i = 0; i < 3; ++i)
+  {
+    const double moveWorld =
+      (fly.Stick[1] * forward[i] + fly.Stick[0] * right[i] + fly.ElevationStick * up[i]) * speed;
+    newTrans[i] = trans[i] - moveWorld;
+  }
+  renderWindow->SetPhysicalTranslation(newTrans);
+  this->UpdateClippingRange();
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::StopFlyMovement()
+{
+  auto& fly = this->Internals->Fly;
+  fly.Active = false;
+  fly.Device = vtkEventDataDevice::Unknown;
+  fly.Stick[0] = 0.0;
+  fly.Stick[1] = 0.0;
+  fly.ElevationStick = 0.0;
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::StartPropGrab(vtkEventDataDevice3D* edd, bool allowNearGrab)
+{
+  auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow);
+  if (!renderWindow || !this->Renderer || !edd)
+  {
+    return false;
+  }
+
+  const int devIdx = static_cast<int>(edd->GetDevice());
+  if (devIdx < 0 || devIdx >= vtkEventDataNumberOfDevices)
+  {
+    return false;
+  }
+
+  double wpos[3];
+  double wdir[3];
+  double wori[4];
+  edd->GetWorldPosition(wpos);
+  edd->GetWorldDirection(wdir);
+  edd->GetWorldOrientation(wori);
+  if (vtkMath::Normalize(wdir) == 0.0)
+  {
+    return false;
+  }
+
+  std::vector<vtkProp3D*> candidates;
+  vtkCollectionSimpleIterator pit;
+  vtkProp* rawProp = nullptr;
+  for (this->AddedProps->InitTraversal(pit); (rawProp = this->AddedProps->GetNextProp(pit));)
+  {
+    auto* prop3d = vtkProp3D::SafeDownCast(rawProp);
+    if (prop3d && prop3d->GetVisibility() && prop3d->GetPickable() && prop3d->GetDragable())
+    {
+      candidates.push_back(prop3d);
+    }
+  }
+  if (candidates.empty())
+  {
+    return false;
+  }
+
+  const double physicalScale = std::max(1e-6, renderWindow->GetPhysicalScale());
+  vtkProp3D* pickedProp = nullptr;
+  bool isRayGrab = true;
+  double attachPoint[3] = { wpos[0], wpos[1], wpos[2] };
+  double anchorDistance = 0.0;
+
+  if (allowNearGrab)
+  {
+    const double margin = 0.03 * physicalScale;
+    double bestDist2 = std::numeric_limits<double>::max();
+    for (vtkProp3D* prop3d : candidates)
+    {
+      const double* bnds = prop3d->GetBounds();
+      if (!bnds || !vtkMath::AreBoundsInitialized(bnds))
+      {
+        continue;
+      }
+      if (wpos[0] >= bnds[0] - margin && wpos[0] <= bnds[1] + margin &&
+        wpos[1] >= bnds[2] - margin && wpos[1] <= bnds[3] + margin &&
+        wpos[2] >= bnds[4] - margin && wpos[2] <= bnds[5] + margin)
+      {
+        const double center[3] = {
+          0.5 * (bnds[0] + bnds[1]),
+          0.5 * (bnds[2] + bnds[3]),
+          0.5 * (bnds[4] + bnds[5]),
+        };
+        const double dist2 = vtkMath::Distance2BetweenPoints(wpos, center);
+        if (dist2 < bestDist2)
+        {
+          bestDist2 = dist2;
+          pickedProp = prop3d;
+        }
+      }
+    }
+    if (pickedProp)
+    {
+      isRayGrab = false;
+      anchorDistance = 0.0;
+    }
+  }
+
+  if (!pickedProp)
+  {
+    vtkNew<vtkCellPicker> picker;
+    picker->PickFromListOn();
+    picker->SetTolerance(ScalePickToleranceForClippingRange(this->Renderer, 0.01));
+    for (vtkProp3D* prop3d : candidates)
+    {
+      picker->AddPickList(prop3d);
+    }
+    if (!picker->Pick3DRay(wpos, wori, this->Renderer))
+    {
+      return false;
+    }
+
+    if (picker->GetPath() && picker->GetPath()->GetFirstNode())
+    {
+      pickedProp = vtkProp3D::SafeDownCast(picker->GetPath()->GetFirstNode()->GetViewProp());
+    }
+    if (!pickedProp)
+    {
+      pickedProp = vtkProp3D::SafeDownCast(picker->GetViewProp());
+    }
+    if (!pickedProp || !pickedProp->GetDragable())
+    {
+      return false;
+    }
+
+    picker->GetPickPosition(attachPoint);
+    double toHit[3];
+    vtkMath::Subtract(attachPoint, wpos, toHit);
+    anchorDistance = std::max(0.05 * physicalScale, vtkMath::Dot(toHit, wdir));
+    isRayGrab = true;
+  }
+
+  // Hand off cleanly if the other controller was already holding this prop.
+  for (int i = 0; i < vtkEventDataNumberOfDevices; ++i)
+  {
+    if (i != devIdx && this->Internals->PropGrabs[i].Active &&
+      this->Internals->PropGrabs[i].Prop == pickedProp)
+    {
+      this->Internals->PropGrabs[i] = {};
+    }
+  }
+
+  this->StopFlyMovement();
+
+  vtkNew<vtkMatrix4x4> attachMat;
+  vtkMatrix4x4::MatrixFromRotation(wori[0], wori[1], wori[2], wori[3], attachMat);
+  attachMat->SetElement(0, 3, attachPoint[0]);
+  attachMat->SetElement(1, 3, attachPoint[1]);
+  attachMat->SetElement(2, 3, attachPoint[2]);
+
+  vtkNew<vtkMatrix4x4> invAttach;
+  vtkMatrix4x4::Invert(attachMat, invAttach);
+
+  vtkNew<vtkMatrix4x4> basePropMatrix;
+  pickedProp->GetModelToWorldMatrix(basePropMatrix);
+
+  auto& grab = this->Internals->PropGrabs[devIdx];
+  grab = {};
+  grab.Active = true;
+  grab.IsRayGrab = isRayGrab;
+  grab.Prop = pickedProp;
+  grab.AnchorDistance = anchorDistance;
+  grab.AnchorYawRadians = 0.0;
+  grab.LastAnchorTime = vtkTimerLog::GetUniversalTime();
+  std::copy(wpos, wpos + 3, grab.LastWorldPosition);
+  std::copy(wdir, wdir + 3, grab.LastWorldDirection);
+  std::copy(wori, wori + 4, grab.LastWorldOrientation);
+  vtkMatrix4x4::Multiply4x4(invAttach, basePropMatrix, grab.BasePropToAttach);
+  return true;
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::UpdatePropGrab(vtkEventDataDevice3D* edd)
+{
+  if (!edd)
+  {
+    return false;
+  }
+
+  const int devIdx = static_cast<int>(edd->GetDevice());
+  if (devIdx < 0 || devIdx >= vtkEventDataNumberOfDevices)
+  {
+    return false;
+  }
+
+  auto& grab = this->Internals->PropGrabs[devIdx];
+  if (!grab.Active)
+  {
+    return false;
+  }
+  if (!grab.Prop)
+  {
+    grab = {};
+    return false;
+  }
+
+  auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow);
+  double physicalScale = renderWindow ? std::max(1e-6, renderWindow->GetPhysicalScale()) : 1.0;
+  double worldUp[3] = { 0.0, 1.0, 0.0 };
+  if (renderWindow)
+  {
+    double* vup = renderWindow->GetPhysicalViewUp();
+    if (vup)
+    {
+      std::copy(vup, vup + 3, worldUp);
+      if (vtkMath::Normalize(worldUp) == 0.0)
+      {
+        worldUp[1] = 1.0;
+      }
+    }
+  }
+
+  // Advance continuous thumbstick anchor adjustments each frame.
+  const double now = vtkTimerLog::GetUniversalTime();
+  const double elapsed =
+    grab.LastAnchorTime > 0.0 ? std::clamp(now - grab.LastAnchorTime, 0.0, 0.1) : 0.0;
+  grab.LastAnchorTime = now;
+  if (elapsed > 0.0)
+  {
+    if (grab.Stick[1] != 0.0)
+    {
+      const double stepScale = std::max(0.35 * physicalScale, grab.AnchorDistance);
+      grab.AnchorDistance =
+        std::max(0.0, grab.AnchorDistance + grab.Stick[1] * stepScale * 1.5 * elapsed);
+    }
+    if (grab.Stick[0] != 0.0)
+    {
+      grab.AnchorYawRadians += -grab.Stick[0] * vtkMath::RadiansFromDegrees(120.0) * elapsed;
+    }
+  }
+
+  double wpos[3];
+  double wdir[3];
+  double wori[4];
+  edd->GetWorldPosition(wpos);
+  edd->GetWorldDirection(wdir);
+  edd->GetWorldOrientation(wori);
+  if (vtkMath::Normalize(wdir) > 0.0)
+  {
+    std::copy(wpos, wpos + 3, grab.LastWorldPosition);
+    std::copy(wdir, wdir + 3, grab.LastWorldDirection);
+    std::copy(wori, wori + 4, grab.LastWorldOrientation);
+  }
+  else
+  {
+    std::copy(grab.LastWorldPosition, grab.LastWorldPosition + 3, wpos);
+    std::copy(grab.LastWorldDirection, grab.LastWorldDirection + 3, wdir);
+    std::copy(grab.LastWorldOrientation, grab.LastWorldOrientation + 4, wori);
+  }
+
+  const double attachPos[3] = {
+    wpos[0] + grab.AnchorDistance * wdir[0],
+    wpos[1] + grab.AnchorDistance * wdir[1],
+    wpos[2] + grab.AnchorDistance * wdir[2],
+  };
+
+  vtkNew<vtkMatrix4x4> attachMat;
+  vtkMatrix4x4::MatrixFromRotation(wori[0], wori[1], wori[2], wori[3], attachMat);
+  if (grab.AnchorYawRadians != 0.0)
+  {
+    vtkNew<vtkMatrix4x4> yawMat;
+    vtkMatrix4x4::MatrixFromRotation(vtkMath::DegreesFromRadians(grab.AnchorYawRadians),
+      worldUp[0], worldUp[1], worldUp[2], yawMat);
+    vtkNew<vtkMatrix4x4> rotated;
+    vtkMatrix4x4::Multiply4x4(yawMat, attachMat, rotated);
+    attachMat->DeepCopy(rotated);
+  }
+  attachMat->SetElement(0, 3, attachPos[0]);
+  attachMat->SetElement(1, 3, attachPos[1]);
+  attachMat->SetElement(2, 3, attachPos[2]);
+
+  vtkNew<vtkMatrix4x4> newModelToWorld;
+  vtkMatrix4x4::Multiply4x4(attachMat, grab.BasePropToAttach, newModelToWorld);
+  grab.Prop->SetPropertiesFromModelToWorldMatrix(newModelToWorld);
+
+  if (this->Renderer)
+  {
+    this->UpdateClippingRange();
+  }
+  return true;
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::AdjustPropGrabAnchor(vtkEventDataDevice3D* edd)
+{
+  if (!edd)
+  {
+    return false;
+  }
+
+  const int devIdx = static_cast<int>(edd->GetDevice());
+  if (devIdx < 0 || devIdx >= vtkEventDataNumberOfDevices)
+  {
+    return false;
+  }
+
+  auto& grab = this->Internals->PropGrabs[devIdx];
+  if (!grab.Active)
+  {
+    return false;
+  }
+
+  const double now = vtkTimerLog::GetUniversalTime();
+  if (edd->GetAction() == vtkEventDataAction::Press)
+  {
+    grab.LastAnchorTime = now;
+    return true;
+  }
+  if (edd->GetAction() == vtkEventDataAction::Release)
+  {
+    grab.Stick[0] = 0.0;
+    grab.Stick[1] = 0.0;
+    grab.LastAnchorTime = 0.0;
+    return true;
+  }
+  if (!IsThumbstick(edd))
+  {
+    return true;
+  }
+
+  const double* stick = edd->GetTrackPadPosition();
+  grab.Stick[0] = ApplyDeadZone(stick[0]);
+  grab.Stick[1] = ApplyDeadZone(stick[1]);
+  if (grab.LastAnchorTime == 0.0)
+  {
+    grab.LastAnchorTime = now;
+  }
+  this->UpdatePropGrab(edd);
+  return true;
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::EndPropGrab(vtkEventDataDevice device)
+{
+  const int devIdx = static_cast<int>(device);
+  if (devIdx < 0 || devIdx >= vtkEventDataNumberOfDevices)
+  {
+    return;
+  }
+
+  const bool wasActive = this->Internals->PropGrabs[devIdx].Active;
+  this->Internals->PropGrabs[devIdx] = {};
+  if (wasActive && this->XRInterfaceControls)
+  {
+    this->XRInterfaceControls->UpdateXRWidgets();
+  }
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::EndAllPropGrabs()
+{
+  bool anyActive = false;
+  for (auto& grab : this->Internals->PropGrabs)
+  {
+    if (grab.Active)
+    {
+      anyActive = true;
+    }
+    grab = {};
+  }
+  if (anyActive && this->XRInterfaceControls)
+  {
+    this->XRInterfaceControls->UpdateXRWidgets();
+  }
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::SetShowFloor(bool show)
+{
+  this->Internals->ShowFloor = show;
+  if (!this->Renderer)
+  {
+    return;
+  }
+
+  if (show)
+  {
+    const bool createdNow = this->Internals->WorldFloorActor == nullptr;
+    if (createdNow)
+    {
+      vtkNew<vtkPlaneSource> plane;
+      plane->SetOrigin(-10.0, 0.0, -10.0);
+      plane->SetPoint1(10.0, 0.0, -10.0);
+      plane->SetPoint2(-10.0, 0.0, 10.0);
+
+      vtkNew<vtkImageData> grid;
+      grid->SetDimensions(512, 512, 1);
+      grid->AllocateScalars(VTK_UNSIGNED_CHAR, 4);
+      constexpr int divSize = 16; // 32 grid divisions across the floor
+      for (int y = 0; y < 512; ++y)
+      {
+        auto* row = static_cast<unsigned char*>(grid->GetScalarPointer(0, y, 0));
+        const bool yLine = (y % divSize) == 0;
+        for (int x = 0; x < 512; ++x)
+        {
+          const bool isLine = yLine || (x % divSize) == 0;
+          const unsigned char c = isLine ? 225 : 255;
+          row[4 * x + 0] = c;
+          row[4 * x + 1] = c;
+          row[4 * x + 2] = c;
+          row[4 * x + 3] = 255;
+        }
+      }
+
+      vtkNew<vtkTexture> texture;
+      texture->SetInputData(grid);
+
+      vtkNew<vtkPolyDataMapper> mapper;
+      mapper->SetInputConnection(plane->GetOutputPort());
+      mapper->RemoveAllClippingPlanes();
+
+      vtkNew<vtkTransform> floorTransform;
+      floorTransform->Identity();
+
+      this->Internals->WorldFloorActor = vtkSmartPointer<vtkActor>::New();
+      this->Internals->WorldFloorActor->SetMapper(mapper);
+      this->Internals->WorldFloorActor->SetTexture(texture);
+      this->Internals->WorldFloorActor->PickableOff();
+      this->Internals->WorldFloorActor->SetUseBounds(false);
+      this->Internals->WorldFloorActor->SetUserTransform(floorTransform);
+      this->UpdateWorldFloor();
+    }
+
+    if (!this->Renderer->HasViewProp(this->Internals->WorldFloorActor))
+    {
+      this->Renderer->AddActor(this->Internals->WorldFloorActor);
+    }
+  }
+  else if (this->Internals->WorldFloorActor &&
+    this->Renderer->HasViewProp(this->Internals->WorldFloorActor))
+  {
+    this->Renderer->RemoveActor(this->Internals->WorldFloorActor);
+  }
+}
+
+//----------------------------------------------------------------------------
+bool vtkPVXRInterfaceHelper::GetShowFloor() const
+{
+  return this->Internals->ShowFloor;
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::UpdateWorldFloor()
+{
+  auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow);
+  if (!renderWindow || !this->Internals->WorldFloorActor)
+  {
+    return;
+  }
+
+  vtkNew<vtkMatrix4x4> mat;
+  renderWindow->GetPhysicalToWorldMatrix(mat);
+  if (auto* tf = vtkTransform::SafeDownCast(this->Internals->WorldFloorActor->GetUserTransform()))
+  {
+    tf->SetMatrix(mat);
+  }
+  if (auto* mapper = this->Internals->WorldFloorActor->GetMapper())
+  {
+    mapper->RemoveAllClippingPlanes();
+  }
+}
+
+//----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::DestroyWorldFloor()
+{
+  if (this->Internals->WorldFloorActor)
+  {
+    if (this->Renderer && this->Renderer->HasViewProp(this->Internals->WorldFloorActor))
+    {
+      this->Renderer->RemoveActor(this->Internals->WorldFloorActor);
+    }
+    if (this->Internals->RenderWindow)
+    {
+      this->Internals->WorldFloorActor->ReleaseGraphicsResources(this->Internals->RenderWindow);
+    }
+    this->Internals->WorldFloorActor = nullptr;
+  }
 }
 
 //----------------------------------------------------------------------------
@@ -2245,6 +3548,83 @@ protected:
 };
 
 //----------------------------------------------------------------------------
+void vtkPVXRInterfaceHelper::UpdateClippingRange()
+{
+  if (!this->Renderer || !this->Renderer->GetActiveCamera())
+  {
+    return;
+  }
+
+  auto* renderWindow = vtkVRRenderWindow::SafeDownCast(this->Internals->RenderWindow);
+  if (!renderWindow)
+  {
+    this->Renderer->ResetCameraClippingRange();
+    return;
+  }
+
+  const double physicalScale =
+    renderWindow->GetPhysicalScale() > 0.0 ? renderWindow->GetPhysicalScale() : 1.0;
+
+  double viewerWorld[3] = { 0.0, 0.0, 0.0 };
+  vtkNew<vtkMatrix4x4> hmdToWorld;
+  if (renderWindow->GetDeviceToWorldMatrixForDevice(
+        vtkEventDataDevice::HeadMountedDisplay, hmdToWorld))
+  {
+    viewerWorld[0] = hmdToWorld->GetElement(0, 3);
+    viewerWorld[1] = hmdToWorld->GetElement(1, 3);
+    viewerWorld[2] = hmdToWorld->GetElement(2, 3);
+  }
+  else
+  {
+    double trans[3] = { 0.0, 0.0, 0.0 };
+    renderWindow->GetPhysicalTranslation(trans);
+    viewerWorld[0] = -trans[0];
+    viewerWorld[1] = -trans[1];
+    viewerWorld[2] = -trans[2];
+  }
+
+  double maxDistWorld = 0.0;
+  const auto accumulateBounds = [&](const double bnds[6])
+  {
+    if (!bnds || !vtkMath::AreBoundsInitialized(bnds))
+    {
+      return;
+    }
+    for (int k = 0; k < 2; ++k)
+    {
+      for (int j = 0; j < 2; ++j)
+      {
+        for (int i = 0; i < 2; ++i)
+        {
+          const double corner[3] = { bnds[i], bnds[2 + j], bnds[4 + k] };
+          const double dist = std::sqrt(vtkMath::Distance2BetweenPoints(corner, viewerWorld));
+          maxDistWorld = std::max(maxDistWorld, dist);
+        }
+      }
+    }
+  };
+
+  double visibleBounds[6];
+  this->Renderer->ComputeVisiblePropBounds(visibleBounds);
+  accumulateBounds(visibleBounds);
+
+  if (this->Internals->ShowFloor && this->Internals->WorldFloorActor &&
+    this->Renderer->HasViewProp(this->Internals->WorldFloorActor))
+  {
+    accumulateBounds(this->Internals->WorldFloorActor->GetBounds());
+  }
+
+  constexpr double minNearPhysical = 0.05;
+  constexpr double minFarPhysical = 100.0;
+  const double farPhysical =
+    std::max(minFarPhysical, (maxDistWorld / physicalScale) * 1.5 + 25.0);
+  const double nearPhysical = std::max(minNearPhysical, farPhysical / 10000.0);
+
+  this->Renderer->GetActiveCamera()->SetClippingRange(
+    nearPhysical * physicalScale, farPhysical * physicalScale);
+}
+
+//----------------------------------------------------------------------------
 void vtkPVXRInterfaceHelper::RenderXRView()
 {
   if (this->Internals->ObserverWidget)
@@ -2781,6 +4161,8 @@ void vtkPVXRInterfaceHelper::SendToXR(vtkSMViewProxy* smview)
 
   this->Renderer->RemoveCuller(this->Renderer->GetCullers()->GetLastItem());
   this->Renderer->SetBackground(pvRenderer->GetBackground());
+  this->Renderer->AddObserver(
+    vtkCommand::StartEvent, this, &vtkPVXRInterfaceHelper::UpdateClippingRange);
   this->Internals->RenderWindow->SetMultiSamples(this->MultiSample ? 8 : 0);
 
   // we always get first pick on events
@@ -2846,7 +4228,8 @@ void vtkPVXRInterfaceHelper::SendToXR(vtkSMViewProxy* smview)
     // Set initial values
     this->SetRightTriggerMode(vtkPVXRInterfaceHelper::ORBIT);
     this->XRInterfaceControls->SetRightTriggerMode(vtkPVXRInterfaceHelper::ORBIT);
-    this->XRInterfaceControls->SetMovementStyle(vtkVRInteractorStyle::GROUNDED_STYLE);
+    this->SetMovementStyle(vtkVRInteractorStyle::FLY_STYLE);
+    this->XRInterfaceControls->SetMovementStyle(vtkVRInteractorStyle::FLY_STYLE);
     this->XRInterfaceControls->SetCurrentMotionFactor(1);
     this->XRInterfaceControls->SetShowFloor(true);
     this->XRInterfaceControls->SetInteractiveRay(false);
@@ -2866,7 +4249,8 @@ void vtkPVXRInterfaceHelper::SendToXR(vtkSMViewProxy* smview)
       shouldShowTheFloor = false;
     }
 #endif
-    ren->SetShowFloor(shouldShowTheFloor);
+    // Use our world-anchored floor actor instead of vtkVRRenderer's physical floor.
+    ren->SetShowFloor(false);
 
     // Retrieve initial View Up direction
     double* viewUpDir = renWin->GetPhysicalViewUp();
@@ -2901,17 +4285,32 @@ void vtkPVXRInterfaceHelper::SendToXR(vtkSMViewProxy* smview)
     }
 
     // start the event loop
-    this->UpdateProps();
-    this->Internals->RenderWindow->Render();
+    if (this->UseOpenXR)
+    {
+      // OpenXR sessions start in XR_SESSION_STATE_IDLE and only begin once
+      // DoOneEvent() polls XR_SESSION_STATE_READY. Initialize the interactor
+      // before UpdateProps() (which calls DoOneEvent()) so action sets are
+      // attached prior to xrBeginSession() and avoid calling xrWaitFrame()
+      // before the session is running.
+      this->Internals->Interactor->Initialize();
+      this->UpdateProps();
+    }
+    else
+    {
+      this->UpdateProps();
+      this->Internals->RenderWindow->Render();
+    }
     this->Renderer->ResetCamera();
-    this->Renderer->ResetCameraClippingRange();
+    this->UpdateClippingRange();
     this->ApplyState();
+    this->UpdateWorldFloor();
+    this->SetShowFloor(shouldShowTheFloor);
 
     this->Internals->Done = false;
     while (!this->Internals->Done)
     {
-      this->Widgets->UpdateWidgetsFromParaView();
       this->DoOneEvent(); // calls render()
+      this->Widgets->UpdateWidgetsFromParaView();
       this->RenderXRView();
 
       this->CollaborationClient->Render();
@@ -2932,6 +4331,11 @@ void vtkPVXRInterfaceHelper::SendToXR(vtkSMViewProxy* smview)
     }
   }
 
+  this->EndOrbit();
+  this->StopFlyMovement();
+  this->EndAllPropGrabs();
+  this->EndMenuSliderDrag();
+
   // disconnect
   this->CollaborationClient->Disconnect();
 
@@ -2945,6 +4349,8 @@ void vtkPVXRInterfaceHelper::SendToXR(vtkSMViewProxy* smview)
     this->Internals->ObserverWidget = nullptr;
   }
 
+  this->DestroyOrbitPivot();
+  this->DestroyWorldFloor();
   this->AddedProps->RemoveAllItems();
   this->Widgets->ReleaseGraphicsResources(); // must delete before the interactor
   if (renWin)
@@ -2969,7 +4375,8 @@ void vtkPVXRInterfaceHelper::ResetCamera()
   this->ToggleShowControls();
 
   this->Renderer->ResetCamera();
-  this->Renderer->ResetCameraClippingRange();
+  this->UpdateClippingRange();
+  this->UpdateWorldFloor();
 }
 
 //----------------------------------------------------------------------------
@@ -2980,6 +4387,7 @@ void vtkPVXRInterfaceHelper::ResetPositions()
     return;
   }
 
+  this->EndAllPropGrabs();
   this->Internals->RenderWindow->MakeCurrent();
 
   vtkCollectionSimpleIterator pit;
@@ -2999,6 +4407,10 @@ void vtkPVXRInterfaceHelper::ResetPositions()
     }
   }
 
+  if (this->XRInterfaceControls)
+  {
+    this->XRInterfaceControls->UpdateXRWidgets();
+  }
   this->DoOneEvent();
 }
 
@@ -3042,8 +4454,9 @@ void vtkPVXRInterfaceHelper::UpdateProps()
       // them as we will be creating copies for VR so that we can interact
       // with them.
       auto* impPlane = vtkImplicitPlaneRepresentation::SafeDownCast(prop);
+      auto* dsImpPlane = vtkDisplaySizedImplicitPlaneRepresentation::SafeDownCast(prop);
       auto* qwidgetrep = vtkQWidgetRepresentation::SafeDownCast(prop);
-      if (impPlane || qwidgetrep)
+      if (impPlane || dsImpPlane || qwidgetrep)
       {
         continue;
       }

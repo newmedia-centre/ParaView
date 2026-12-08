@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <string>
@@ -328,6 +329,179 @@ void removeFilter(vtkSMSourceProxy* filter)
   vtkNew<vtkSMParaViewPipelineController> controller;
   controller->UnRegisterProxy(filter);
 }
+
+struct ScopedFlag
+{
+  bool& Flag;
+  explicit ScopedFlag(bool& flag)
+    : Flag(flag)
+  {
+    this->Flag = true;
+  }
+  ~ScopedFlag() { this->Flag = false; }
+};
+
+bool isXMLFilter(vtkSMSourceProxy* proxy, const char* name1, const char* name2 = nullptr)
+{
+  if (!proxy)
+  {
+    return false;
+  }
+  const char* group = proxy->GetXMLGroup();
+  const char* name = proxy->GetXMLName();
+  if (!group || !name || std::strcmp(group, "filters") != 0)
+  {
+    return false;
+  }
+  return std::strcmp(name, name1) == 0 || (name2 && std::strcmp(name, name2) == 0);
+}
+
+bool isSectionProxy(vtkSMSourceProxy* proxy)
+{
+  if (!isXMLFilter(proxy, "Clip", "Cut"))
+  {
+    return false;
+  }
+  const char* propName =
+    std::strcmp(proxy->GetXMLName(), "Cut") == 0 ? "CutFunction" : "ClipFunction";
+  vtkSMProxy* fn = vtkSMPropertyHelper(proxy, propName, /*quiet=*/true).GetAsProxy();
+  return fn && fn->GetProperty("Origin") && fn->GetProperty("Normal");
+}
+
+bool isContourProxy(vtkSMSourceProxy* proxy)
+{
+  return isXMLFilter(proxy, "Contour");
+}
+
+vtkSMSourceProxy* getFilterInput(vtkSMSourceProxy* filter)
+{
+  return filter
+    ? vtkSMSourceProxy::SafeDownCast(
+        vtkSMPropertyHelper(filter, "Input", /*quiet=*/true).GetAsProxy())
+    : nullptr;
+}
+
+vtkSMSourceProxy* findExistingConsumerFilter(
+  vtkSMSourceProxy* input, bool (*predicate)(vtkSMSourceProxy*), vtkSMViewProxy* view)
+{
+  if (!input)
+  {
+    return nullptr;
+  }
+  vtkSMSourceProxy* fallback = nullptr;
+  for (unsigned int i = 0; i < input->GetNumberOfConsumers(); ++i)
+  {
+    auto* candidate = vtkSMSourceProxy::SafeDownCast(input->GetConsumerProxy(i));
+    if (!predicate(candidate))
+    {
+      continue;
+    }
+    if (!fallback)
+    {
+      fallback = candidate;
+    }
+    if (view)
+    {
+      if (vtkSMRepresentationProxy* repr = view->FindRepresentation(candidate, 0))
+      {
+        if (vtkSMPropertyHelper(repr, "Visibility", /*quiet=*/true).GetAsInt() != 0)
+        {
+          return candidate;
+        }
+      }
+    }
+  }
+  return fallback;
+}
+
+void syncSectionStateFromProxy(
+  SectionState& section, vtkSMSourceProxy* filter, vtkSMSourceProxy* input)
+{
+  section.Filter = filter;
+  const char* xmlName = filter ? filter->GetXMLName() : nullptr;
+  section.Mode = (xmlName && std::strcmp(xmlName, "Cut") == 0) ? SLICE : CLIP;
+  if (section.Mode == CLIP)
+  {
+    section.Invert = vtkSMPropertyHelper(filter, "Invert", /*quiet=*/true).GetAsInt() != 0;
+  }
+
+  vtkSMProxy* plane =
+    vtkSMPropertyHelper(filter, section.Mode == CLIP ? "ClipFunction" : "CutFunction",
+      /*quiet=*/true)
+      .GetAsProxy();
+  double origin[3] = { 0.0, 0.0, 0.0 };
+  double normal[3] = { 1.0, 0.0, 0.0 };
+  if (plane)
+  {
+    vtkSMPropertyHelper(plane, "Origin", /*quiet=*/true).Get(origin, 3);
+    vtkSMPropertyHelper(plane, "Normal", /*quiet=*/true).Get(normal, 3);
+    if (vtkMath::Normalize(normal) == 0.0)
+    {
+      normal[0] = 1.0;
+    }
+  }
+
+  section.Axis = AXIS_SURFACE;
+  section.HasAnchor = true;
+  std::copy(origin, origin + 3, section.Anchor);
+  std::copy(normal, normal + 3, section.SurfaceNormal);
+
+  double bounds[6];
+  if (getBounds(input, bounds))
+  {
+    const double center[3] = { 0.5 * (bounds[0] + bounds[1]), 0.5 * (bounds[2] + bounds[3]),
+      0.5 * (bounds[4] + bounds[5]) };
+    const double centerTol = 1e-4 * std::max(1.0, diagonal(bounds));
+    if (vtkMath::Distance2BetweenPoints(origin, center) <= centerTol * centerTol)
+    {
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        double axisVec[3] = { 0.0, 0.0, 0.0 };
+        axisVec[axis] = 1.0;
+        if (std::abs(vtkMath::Dot(normal, axisVec) - 1.0) < 1e-4)
+        {
+          section.Axis = axis;
+          section.HasAnchor = false;
+          break;
+        }
+      }
+    }
+  }
+
+  section.Position = 0;
+  section.Rotation1 = 0;
+  section.Rotation2 = 0;
+}
+
+void syncContourStateFromProxy(
+  ContourState& contour, vtkSMSourceProxy* filter, vtkSMSourceProxy* input)
+{
+  contour.Filter = filter;
+  const char* arrName =
+    vtkSMPropertyHelper(filter, "SelectInputScalars", /*quiet=*/true).GetInputArrayNameToProcess();
+  if (arrName && arrName[0] != '\0')
+  {
+    contour.Array = arrName;
+  }
+  else
+  {
+    const std::vector<std::string> arrays = pointScalarArrays(input);
+    if (!arrays.empty())
+    {
+      contour.Array = arrays.front();
+    }
+  }
+
+  double range[2] = { 0.0, 0.0 };
+  vtkSMPropertyHelper values(filter, "ContourValues", /*quiet=*/true);
+  if (!contour.Array.empty() && arrayRange(input, contour.Array, range) &&
+    values.GetNumberOfElements() > 0 && range[1] > range[0])
+  {
+    const double frac = (values.GetAsDouble(0) - range[0]) / (range[1] - range[0]);
+    contour.Value = std::clamp(
+      static_cast<int>(std::lround(frac * ContourSliderSteps)), 0, ContourSliderSteps);
+  }
+}
 }
 
 //------------------------------------------------------------------------------
@@ -364,6 +538,7 @@ struct pqXRInterfaceFilterControls::pqInternals
   std::map<vtkSMSourceProxy*, TargetState> Targets;
   vtkWeakPointer<vtkSMSourceProxy> Current;
   bool PickPending = false;
+  bool UpdatingPipeline = false;
 
   TargetState* current()
   {
@@ -607,25 +782,77 @@ void pqXRInterfaceFilterControls::buildContourPage()
 //------------------------------------------------------------------------------
 void pqXRInterfaceFilterControls::setSelectedSource(pqPipelineSource* source)
 {
+  if (this->Internals->UpdatingPipeline)
+  {
+    return;
+  }
+
   if (!source)
   {
     source = pqActiveObjects::instance().activeSource();
   }
   vtkSMSourceProxy* proxy = source ? source->getSourceProxy() : nullptr;
 
-  // Selecting one of our filters acts on its input
+  // Selecting one of our filters acts on its input; if the user selected a
+  // specific Clip/Cut/Contour proxy in the pipeline browser, adopt it so
+  // subsequent edits modify that filter instead of creating a duplicate.
+  bool matchedKnownFilter = false;
   for (auto& item : this->Internals->Targets)
   {
     if (proxy && (item.second.Section.Filter == proxy || item.second.Contour.Filter == proxy))
     {
       proxy = item.first;
+      matchedKnownFilter = true;
       break;
     }
   }
 
-  if (proxy && this->Internals->Targets.find(proxy) == this->Internals->Targets.end())
+  if (proxy && !matchedKnownFilter)
   {
-    this->Internals->Targets[proxy].Input = proxy;
+    if (isSectionProxy(proxy))
+    {
+      if (vtkSMSourceProxy* input = getFilterInput(proxy))
+      {
+        auto& target = this->Internals->Targets[input];
+        target.Input = input;
+        syncSectionStateFromProxy(target.Section, proxy, input);
+        proxy = input;
+        matchedKnownFilter = true;
+      }
+    }
+    else if (isContourProxy(proxy))
+    {
+      if (vtkSMSourceProxy* input = getFilterInput(proxy))
+      {
+        auto& target = this->Internals->Targets[input];
+        target.Input = input;
+        syncContourStateFromProxy(target.Contour, proxy, input);
+        proxy = input;
+        matchedKnownFilter = true;
+      }
+    }
+  }
+
+  if (proxy && !matchedKnownFilter)
+  {
+    auto& target = this->Internals->Targets[proxy];
+    target.Input = proxy;
+    if (!target.Section.Filter)
+    {
+      if (vtkSMSourceProxy* existing =
+            findExistingConsumerFilter(proxy, isSectionProxy, this->Internals->view()))
+      {
+        syncSectionStateFromProxy(target.Section, existing, proxy);
+      }
+    }
+    if (!target.Contour.Filter)
+    {
+      if (vtkSMSourceProxy* existing =
+            findExistingConsumerFilter(proxy, isContourProxy, this->Internals->view()))
+      {
+        syncContourStateFromProxy(target.Contour, existing, proxy);
+      }
+    }
   }
   this->Internals->Current = proxy;
 
@@ -644,40 +871,47 @@ void pqXRInterfaceFilterControls::setSectionMode(int mode)
     return;
   }
 
+  vtkSMSourceProxy* input = target->Input;
   SectionState& section = target->Section;
   const bool wasActive = section.Filter != nullptr;
   const bool sameMode = section.Mode == mode;
-  if (wasActive)
   {
-    vtkSmartPointer<vtkSMSourceProxy> filter = section.Filter;
-    section.Filter = nullptr;
-    // Unregistering may change the pipeline browser selection, keep our target
-    vtkSMSourceProxy* input = target->Input;
-    removeFilter(filter);
-    this->Internals->Current = input;
-  }
-  section.Mode = mode;
-
-  if (!(wasActive && sameMode))
-  {
-    section.Filter = createFilter(mode == CLIP ? "Clip" : "Cut", target->Input);
-    if (section.Filter)
+    // Registering or unregistering proxies synchronously emits selection
+    // changes; ignore them until our target state is updated.
+    ScopedFlag guard(this->Internals->UpdatingPipeline);
+    if (wasActive)
     {
-      this->applySection();
-      vtkNew<vtkSMParaViewPipelineControllerWithRendering> controller;
-      controller->Show(section.Filter, 0, view);
-      if (!target->InputHidden)
+      vtkSmartPointer<vtkSMSourceProxy> filter = section.Filter;
+      section.Filter = nullptr;
+      removeFilter(filter);
+      this->Internals->Current = input;
+    }
+    section.Mode = mode;
+
+    if (!(wasActive && sameMode))
+    {
+      section.Filter = createFilter(mode == CLIP ? "Clip" : "Cut", input);
+      this->Internals->Current = input;
+      if (section.Filter)
       {
-        target->InputHidden = hideInputLikeParaView(target->Input, view);
+        this->applySection();
+        vtkNew<vtkSMParaViewPipelineControllerWithRendering> controller;
+        controller->Show(section.Filter, 0, view);
+        if (!target->InputHidden)
+        {
+          target->InputHidden = hideInputLikeParaView(input, view);
+        }
+        this->Internals->Current = input;
       }
     }
-  }
-  else if (target->InputHidden)
-  {
-    // Turned off: bring back the original data
-    vtkNew<vtkSMParaViewPipelineControllerWithRendering> controller;
-    controller->Show(target->Input, 0, view);
-    target->InputHidden = false;
+    else if (target->InputHidden)
+    {
+      // Turned off: bring back the original data
+      vtkNew<vtkSMParaViewPipelineControllerWithRendering> controller;
+      controller->Show(input, 0, view);
+      target->InputHidden = false;
+      this->Internals->Current = input;
+    }
   }
 
   this->updateUI();
@@ -868,6 +1102,7 @@ void pqXRInterfaceFilterControls::sectionPlaneDragged(
     vtkSMPropertyHelper(plane, "Origin").Set(dataOrigin, 3);
     vtkSMPropertyHelper(plane, "Normal").Set(dataNormal, 3);
     plane->UpdateVTKObjects();
+    section.Filter->UpdateVTKObjects();
     this->render();
   }
 
@@ -896,38 +1131,42 @@ void pqXRInterfaceFilterControls::setContourEnabled(bool enabled)
     return;
   }
 
+  vtkSMSourceProxy* input = target->Input;
   ContourState& contour = target->Contour;
-  if (enabled && !contour.Filter)
   {
-    const std::vector<std::string> arrays = pointScalarArrays(target->Input);
-    if (arrays.empty())
+    ScopedFlag guard(this->Internals->UpdatingPipeline);
+    if (enabled && !contour.Filter)
     {
-      this->updateUI();
-      return;
-    }
-    if (std::find(arrays.begin(), arrays.end(), contour.Array) == arrays.end())
-    {
-      contour.Array = arrays.front();
-    }
+      const std::vector<std::string> arrays = pointScalarArrays(input);
+      if (arrays.empty())
+      {
+        this->updateUI();
+        return;
+      }
+      if (std::find(arrays.begin(), arrays.end(), contour.Array) == arrays.end())
+      {
+        contour.Array = arrays.front();
+      }
 
-    contour.Filter = createFilter("Contour", target->Input);
-    if (contour.Filter)
-    {
-      vtkSMPropertyHelper(contour.Filter, "ComputeScalars", /*quiet=*/true).Set(1);
-      this->applyContour();
-      // Iso lines/surfaces are shown on top of the data, the input stays visible
-      vtkNew<vtkSMParaViewPipelineControllerWithRendering> controller;
-      controller->Show(contour.Filter, 0, view);
+      contour.Filter = createFilter("Contour", input);
+      this->Internals->Current = input;
+      if (contour.Filter)
+      {
+        vtkSMPropertyHelper(contour.Filter, "ComputeScalars", /*quiet=*/true).Set(1);
+        this->applyContour();
+        // Iso lines/surfaces are shown on top of the data, the input stays visible
+        vtkNew<vtkSMParaViewPipelineControllerWithRendering> controller;
+        controller->Show(contour.Filter, 0, view);
+        this->Internals->Current = input;
+      }
     }
-  }
-  else if (!enabled && contour.Filter)
-  {
-    vtkSmartPointer<vtkSMSourceProxy> filter = contour.Filter;
-    contour.Filter = nullptr;
-    // Unregistering may change the pipeline browser selection, keep our target
-    vtkSMSourceProxy* input = target->Input;
-    removeFilter(filter);
-    this->Internals->Current = input;
+    else if (!enabled && contour.Filter)
+    {
+      vtkSmartPointer<vtkSMSourceProxy> filter = contour.Filter;
+      contour.Filter = nullptr;
+      removeFilter(filter);
+      this->Internals->Current = input;
+    }
   }
 
   this->updateUI();
@@ -977,9 +1216,11 @@ void pqXRInterfaceFilterControls::updateXRWidgets()
 {
   vtkPVXRInterfaceWidgets* widgets = this->Internals->Helper->GetWidgets();
   TargetState* target = this->Internals->current();
+  const bool inVR = this->Internals->Helper->InVR();
+  widgets->SetSuppressParaViewPlaneWidget(inVR && target && target->Section.Filter != nullptr);
   double bounds[6];
-  if (!this->Internals->Helper->InVR() || !target || !target->Section.Filter ||
-    !target->Section.ShowPlane || !getBounds(target->Input, bounds))
+  if (!inVR || !target || !target->Section.Filter || !target->Section.ShowPlane ||
+    !getBounds(target->Input, bounds))
   {
     widgets->HideSectionPlane();
     return;

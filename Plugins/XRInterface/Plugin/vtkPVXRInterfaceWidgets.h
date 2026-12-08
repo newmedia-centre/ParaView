@@ -17,6 +17,7 @@
 #include <future>     // for ivar
 #include <vector> // for ivar
 
+class vtkAbstractWidget;
 class vtkBoxWidget2;
 class vtkDataSetAttributes;
 class vtkEventData;
@@ -151,6 +152,7 @@ public:
   void ShowSectionPlane(const double origin[3], const double normal[3], double size);
   void HideSectionPlane();
   void SetSectionPlaneCallback(SectionPlaneCallback callback);
+  void SetSuppressParaViewPlaneWidget(bool suppress);
   ///@}
 
   /**
@@ -244,7 +246,7 @@ protected:
   /**
    * Plane widgets that can be dragged with the controller ray.
    */
-  std::vector<vtkImplicitPlaneWidget2*> GetRayDraggablePlanes();
+  std::vector<vtkAbstractWidget*> GetRayDraggablePlanes();
 
   void SectionPlaneEvent(vtkObject* caller, unsigned long event, void* calldata);
 

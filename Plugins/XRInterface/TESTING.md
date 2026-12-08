@@ -34,28 +34,29 @@ Created with the Valve Index controller, some adaptations may be needed for othe
 ## In the XR menu, in “Interaction” tab
 
  - “Right Trigger” combo box (“Orbit” is the default):
-   - Check “Orbit” action: aim at the data, hold the trigger and sweep the ray (the view orbits around the point aimed at, the data does not move)
+   - Check “Orbit” action: aim at the data, hold the trigger and sweep the ray (your POV orbits around the exact point at the end of the ray where interaction started, marked by a cyan pivot dot while the ray terminates at that point)
    - While orbiting, push a thumbstick forward/back (moves toward/away from the orbit point)
-   - Release the trigger while aiming at nothing, then orbit again (orbits around the center of the data)
-   - Check “Pick” action (pick with the ray)
-   - Check “Grab” action (controller must be in actor bounding box)
+   - Release the trigger while aiming at the floor or open space, then orbit again (pivots strictly around the ray endpoint where interaction started rather than jumping to the data center)
+   - Check “Pick” action (ray grab with 6-DOF dynamic attach: object follows ray and controller rotation delta; thumbstick forward/back pushes/pulls along ray, left/right spins around vertical axis)
+   - Check “Grab” action (near grab when controller is inside object bounds, or ray grab at a distance, matching controller rotation delta)
    - Check “Probe” (pick a cell)
    - Check “Interactive Crop” (keep trigger pressed)
    - Check “Add Point to Source” (will automatically add to the poly line source, make sure it is selected in the pipeline view)
    - Check “Teleportation” (teleport with the ray, make sure that the ray intersect with the prop you want to teleport to)
    - Back to “Orbit” action
  - Push the right thumbstick left/right (snap turns 30° around your head)
- - Outside of the menu, switch to “Pick” or “Grab” and move the wavelet
+ - Outside of the menu, switch to “Pick” or “Grab”, move and rotate the wavelet (verify rotation matches controller movement)
  - Press “Reset Actors Position“ (actors should come back to their position before picking)
  - Toggle and check “Interactive Ray” (ray should change color upon intersecting an actor)
 
 ## In the XR menu, in “Movement” tab
 
- - “Movement Style” combo box:
-   - Check “Flying” movement style (only left joystick, follows controller orientation/direction)
+ - “Movement Style” combo box (“Flying” is the default):
+   - Check “Flying” movement style (left joystick flies forward/back along the headset gaze direction and strafes left/right; right joystick up/down moves vertically up/down like Grounded, while left/right snap-turns)
    - Check “Grounded” movement style (left joystick for horizontal movement, right joystick for vertical movement)
- - Move “Movement speed” slider and check movement speed change (with joystick)
+ - Hold and drag any XR menu slider (“Movement speed”, “Position”, “Rotate about …”, “Plane Size”, “Value”) continuously while holding the trigger without any initial freeze
  - Press “Reset Camera” (actors must come back to center of the room)
+ - Move away from your current position (check that the far floor/data remain visible without premature far clipping)
  - Save camera poses:
    - Click “Save Pose” (a new button should appear in the toolbar)
    - Move away from your current position (with joystick or by moving physically)
@@ -78,8 +79,8 @@ Created with the Valve Index controller, some adaptations may be needed for othe
  - Place two points with right trigger (should place distance info)
  - Press “Ruler” again
  - Toggle “Navigation Panel” (should appear above the left controller)
- - Press “Add Crop Plane” (should place a clip widget in front)
- - Grab it and check that it moves with the controller
+ - Press “Add Crop Plane” (should place a cyan clip widget in front)
+ - Aim with the controller ray at the plane surface, border, or center sphere and drag (plane slides and tilts with controller delta; thumbstick forward/back pushes/pulls depth, left/right spins orientation); aim at the normal arrow to rotate direction in place
  - Toggle “Snap Crop Planes”
  - Grab the plane and move it slowly in a horizontal position (should snap)
  - Toggle “Hide Crop Planes” to ensure it hides the crop plane
@@ -88,18 +89,19 @@ Created with the Valve Index controller, some adaptations may be needed for othe
  - Grab it and check that it moves with the controller
  - Toggle “Hide Crop Planes” to ensure it hides the thick crop
  - Press “Remove All Crop Planes”
+ - Select the desktop “Slice1” in the Pipeline Browser and verify its single fixed-world-size plane is shown (no duplicate overlaid plane, no scaling with head angle) and can be aimed at, dragged, slid, and tilted live with the controller ray
 
 ## In the XR menu, in “Clip” tab
 
- - Select the wavelet in the XR menu pipeline browser
- - Press “X” (a Clip filter is created and applied without Apply, an orange plane is shown)
- - Press “Y” and “Z” (the clip normal follows)
- - Move the “Position”, “Rotate about …” and “Plane Size” sliders (clip and plane update live)
+ - Select the wavelet (or an existing Clip/Slice) in the XR menu pipeline browser
+ - Press “X” (a Clip filter is created and applied without Apply, a single orange fixed-world-size plane is shown with no duplicate)
+ - Press “Y” and “Z” (the existing Clip filter updates in place without creating a second filter)
+ - Hold and drag the “Position”, “Rotate about …” and “Plane Size” sliders continuously (clip and plane update live on the same filter; turning your head does not resize the plane)
  - Toggle “Invert”
- - Drag the orange plane with the ray (the clip follows, sliders restart from the dragged plane)
+ - Aim the controller ray at the plane surface, border frame, or center sphere to slide and tilt it across the object, or at the normal arrow to rotate its direction (clip updates live, sliders restart from the dragged plane)
  - Press “Align to Surface”, aim at the data and pull the trigger (plane goes through the point, along the surface normal)
- - Press “Slice” (the Clip is replaced by a Slice with the same plane), press “Slice” again (removed, wavelet visible again)
- - Toggle “Show Plane” to hide/show the orange plane
+ - Press “Slice” (replaces the Clip with a single Slice with the same plane), press “Slice” again (removed, wavelet visible again)
+ - Toggle “Show Plane” to hide/show the section plane
 
 ## In the XR menu, in “Iso Surface” tab
 

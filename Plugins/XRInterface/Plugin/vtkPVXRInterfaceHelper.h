@@ -25,7 +25,8 @@
 // clang-format on
 #endif
 
-#include "vtkNew.h" // for ivars
+#include "vtkEventData.h"      // for enum vtkEventDataDevice
+#include "vtkNew.h"            // for ivars
 #include "vtkObject.h"
 #include "vtkOpenGLRenderer.h" // TODO should not be needed
 #include "vtkVRCamera.h"       // for visibility of enum Pose
@@ -396,6 +397,14 @@ public:
   vtkGetMacro(NeedStillRender, bool);
   ///@}
 
+  ///@{
+  /**
+   * Set/get whether the world-anchored floor grid is shown.
+   */
+  void SetShowFloor(bool show);
+  bool GetShowFloor() const;
+  ///@}
+
   /**
    * Get the renderer.
    */
@@ -443,6 +452,48 @@ protected:
   bool StartOrbit(vtkEventDataDevice3D* edd);
   void UpdateOrbit(vtkEventDataDevice3D* edd);
   void EndOrbit();
+  void ShowOrbitPivot(const double pivot[3], double radius);
+  void HideOrbitPivot();
+  void DestroyOrbitPivot();
+  ///@}
+
+  ///@{
+  /**
+   * Head-directed flying locomotion and vertical elevation using thumbsticks.
+   */
+  bool HandleFlyMovement(vtkEventDataDevice3D* edd);
+  bool HandleFlyElevation(vtkEventDataDevice3D* edd);
+  void UpdateFlyMovement();
+  void StopFlyMovement();
+  ///@}
+
+  ///@{
+  /**
+   * Direct hold-and-drag handling for QSlider controls on the XR menu panel.
+   */
+  bool HandleMenuSliderSelect(vtkEventDataDevice3D* edd);
+  bool UpdateMenuSliderDrag(vtkEventDataDevice3D* edd);
+  void EndMenuSliderDrag();
+  ///@}
+
+  ///@{
+  /**
+   * Unity XRI-style 6-DOF object grab/pick with dynamic attach and
+   * thumbstick anchor control.
+   */
+  bool StartPropGrab(vtkEventDataDevice3D* edd, bool allowNearGrab);
+  bool UpdatePropGrab(vtkEventDataDevice3D* edd);
+  bool AdjustPropGrabAnchor(vtkEventDataDevice3D* edd);
+  void EndPropGrab(vtkEventDataDevice device);
+  void EndAllPropGrabs();
+  ///@}
+
+  ///@{
+  /**
+   * Manage the world-anchored floor grid actor.
+   */
+  void UpdateWorldFloor();
+  void DestroyWorldFloor();
   ///@}
 
   /**
@@ -470,6 +521,7 @@ protected:
 
   void DoOneEvent();
   void RenderXRView();
+  void UpdateClippingRange();
 
 private:
   vtkPVXRInterfaceHelper(const vtkPVXRInterfaceHelper&) = delete;
